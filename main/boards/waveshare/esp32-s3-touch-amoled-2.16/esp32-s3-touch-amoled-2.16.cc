@@ -174,6 +174,16 @@ protected:
     }
 };
 
+// Claude Charm: the same codec, but the taco hears what is played so his mouth can follow it.
+class CharmAudioCodec : public BoxAudioCodec {
+public:
+    using BoxAudioCodec::BoxAudioCodec;
+    void OutputData(std::vector<int16_t>& data) override {
+        TacoCharacter::HearOutput(data.data(), data.size());
+        BoxAudioCodec::OutputData(data);
+    }
+};
+
 class WaveshareEsp32s3TouchAMOLED2inch16 : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
@@ -358,7 +368,7 @@ public:
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        static BoxAudioCodec audio_codec(
+        static CharmAudioCodec audio_codec(
             i2c_bus_, 
             AUDIO_INPUT_SAMPLE_RATE, 
             AUDIO_OUTPUT_SAMPLE_RATE,

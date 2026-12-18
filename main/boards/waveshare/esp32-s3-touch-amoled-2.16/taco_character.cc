@@ -2,6 +2,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include "application.h"
 #include "assets.h"
@@ -9,12 +10,53 @@
 
 #define TAG "TacoCharacter"
 
+std::atomic<uint8_t> TacoCharacter::loud_{0};
+std::atomic<uint32_t> TacoCharacter::loud_ms_{0};
+
+static uint32_t BootMs() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+// Runs on the audio task. A new block can only raise the level; it falls on its own between words.
+void TacoCharacter::HearOutput(const int16_t* pcm, size_t samples) {
+    uint32_t now = BootMs();
+    uint8_t block = taco_loudness(pcm, samples);
+    uint8_t left = taco_loud_decay(loud_, now - loud_ms_);
+    loud_ = block > left ? block : left;
+    loud_ms_ = now;
+}
+
+// Runs on the LVGL task. Only a sideways drag turns him, so taps and up or down swipes stay free for other uses.
+void TacoCharacter::OnTouch(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t* indev = lv_event_get_indev(e);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        taco_head_release(&head_);
+        return;
+    }
+    if (indev == nullptr || (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING)) {
+        return;
+    }
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (code == LV_EVENT_PRESSED) {
+        press_ = p;
+        taco_head_press(&head_);
+    } else {
+        taco_head_drag(&head_, p.x - press_.x, p.y - press_.y, lv_tick_get());
+    }
+}
+
 void TacoCharacter::Begin(lv_obj_t* parent, lv_obj_t* hide1, lv_obj_t* hide2) {
     hide_[0] = hide1;
     hide_[1] = hide2;
     image_ = lv_image_create(parent);
     lv_obj_center(image_);
     lv_obj_add_flag(image_, LV_OBJ_FLAG_HIDDEN);
+    taco_head_init(&head_);
+    lv_obj_add_flag(image_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(image_, [](lv_event_t* e) { static_cast<TacoCharacter*>(lv_event_get_user_data(e))->OnTouch(e); },
+                        LV_EVENT_ALL, this);
     // The Spicy personality: he keeps the chili, and everyday faces swap for spicy ones.
     spicy_ = Settings("charm").GetBool("spicy", false);
     lv_timer_create([](lv_timer_t* t) { static_cast<TacoCharacter*>(lv_timer_get_user_data(t))->Tick(); },
@@ -125,14 +167,13 @@ void TacoCharacter::Tick() {
     in.spicy = spicy_;
     in.ms = now - mood_start_;
     in.seed = 0x5eed;
-    // TODO: take the loudness of the audio being played. Until then the mouth follows a fixed pattern.
-    in.loud = static_cast<uint8_t>((now / 90) * 37 % 7 * 36);
+    in.loud = taco_loud_decay(loud_, BootMs() - loud_ms_);
 
     taco_look_t look;
     taco_face(&in, &look);
     taco_rect_t dirty;
-    unsigned front = taco_angle_index(0, 0);
-    taco_err_t err = taco_view_set(&view_, front, look.state, &dirty);
+    unsigned angle = taco_head_step(&head_, now);  // a new angle redraws the whole sprite
+    taco_err_t err = taco_view_set(&view_, angle, look.state, &dirty);
     if (err != TACO_OK) {
         Fail("could not draw the taco", err);
         return;
