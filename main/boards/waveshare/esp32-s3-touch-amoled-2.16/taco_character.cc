@@ -1,0 +1,155 @@
+#include "taco_character.h"
+
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+
+#include "application.h"
+#include "assets.h"
+#include "settings.h"
+
+#define TAG "TacoCharacter"
+
+void TacoCharacter::Begin(lv_obj_t* parent, lv_obj_t* hide1, lv_obj_t* hide2) {
+    hide_[0] = hide1;
+    hide_[1] = hide2;
+    image_ = lv_image_create(parent);
+    lv_obj_center(image_);
+    lv_obj_add_flag(image_, LV_OBJ_FLAG_HIDDEN);
+    // The Spicy personality: he keeps the chili, and everyday faces swap for spicy ones.
+    spicy_ = Settings("charm").GetBool("spicy", false);
+    lv_timer_create([](lv_timer_t* t) { static_cast<TacoCharacter*>(lv_timer_get_user_data(t))->Tick(); },
+                    kTickMs, this);
+}
+
+bool TacoCharacter::SetEmotion(const char* emotion) {
+    int mood = taco_mood_from_emotion(emotion);
+    if (mood < 0) {
+        return false;
+    }
+    mood_ = mood;
+    return ready_;
+}
+
+void TacoCharacter::Fail(const char* why, int code) {
+    ESP_LOGE(TAG, "%s (%d). Showing the stock emoji instead.", why, code);
+    failed_ = true;
+    ready_ = false;
+    if (image_ != nullptr) {
+        lv_obj_add_flag(image_, LV_OBJ_FLAG_HIDDEN);
+    }
+    for (auto obj : hide_) {
+        if (obj != nullptr) {
+            lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+bool TacoCharacter::Load() {
+    void* data = nullptr;
+    size_t size = 0;
+    if (!Assets::GetInstance().GetAssetData(kPackName, data, size)) {
+        return false;  // the assets partition may not be ready yet: Tick tries again
+    }
+    // Known gap: if new assets are downloaded later, the partition is remapped and this pointer goes stale.
+    pack_ = static_cast<taco_pack_t*>(heap_caps_calloc(1, sizeof(taco_pack_t), MALLOC_CAP_SPIRAM));
+    if (pack_ == nullptr) {
+        Fail("out of memory", 0);
+        return false;
+    }
+    taco_err_t err = taco_pack_open(pack_, static_cast<const uint8_t*>(data), size);
+    if (err != TACO_OK) {
+        Fail("the pack is not valid", err);
+        return false;
+    }
+    size_t n = static_cast<size_t>(pack_->w) * pack_->h;
+    auto base = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM));
+    auto frame = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM));
+    auto scratch = static_cast<uint8_t*>(heap_caps_malloc(pack_->max_patch, MALLOC_CAP_SPIRAM));
+    pixels_ = static_cast<uint16_t*>(heap_caps_calloc(n, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    if (base == nullptr || frame == nullptr || scratch == nullptr || pixels_ == nullptr) {
+        Fail("out of memory", 1);
+        return false;
+    }
+    taco_view_init(&view_, pack_, base, frame, scratch);
+
+    dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
+    dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+    dsc_.header.w = pack_->w;
+    dsc_.header.h = pack_->h;
+    dsc_.header.stride = pack_->w * 2;
+    dsc_.data_size = n * 2;
+    dsc_.data = reinterpret_cast<const uint8_t*>(pixels_);
+    lv_image_set_src(image_, &dsc_);
+    lv_obj_remove_flag(image_, LV_OBJ_FLAG_HIDDEN);
+    ready_ = true;
+    ESP_LOGI(TAG, "Taco pack loaded: %u x %u, %u angles, %u KB of working memory", pack_->w, pack_->h,
+             pack_->angles, static_cast<unsigned>((n * 4 + pack_->max_patch + sizeof(taco_pack_t)) / 1024));
+    return true;
+}
+
+// Runs on the LVGL task, with the display lock held.
+void TacoCharacter::Tick() {
+    uint32_t now = lv_tick_get();
+    if (!ready_) {
+        if (failed_ || (last_try_ != 0 && now - last_try_ < 1000)) {
+            return;
+        }
+        last_try_ = now ? now : 1;
+        if (!Load()) {
+            return;
+        }
+    }
+    for (auto obj : hide_) {
+        if (obj != nullptr) {
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    // Listening and speaking come from the device itself. Everything else is the last emotion set.
+    int mood = mood_;
+    DeviceState state = Application::GetInstance().GetDeviceState();
+    if (state == kDeviceStateListening) {
+        mood = TACO_MOOD_listen;
+    } else if (state == kDeviceStateSpeaking) {
+        mood = TACO_MOOD_speak;
+    } else if (spicy_) {
+        mood = taco_spice(static_cast<taco_mood_t>(mood));
+    }
+    if (mood != shown_) {
+        shown_ = mood;
+        mood_start_ = now;
+    }
+
+    taco_face_in_t in = {};
+    in.mood = static_cast<taco_mood_t>(mood);
+    in.spicy = spicy_;
+    in.ms = now - mood_start_;
+    in.seed = 0x5eed;
+    // TODO: take the loudness of the audio being played. Until then the mouth follows a fixed pattern.
+    in.loud = static_cast<uint8_t>((now / 90) * 37 % 7 * 36);
+
+    taco_look_t look;
+    taco_face(&in, &look);
+    taco_rect_t dirty;
+    unsigned front = taco_angle_index(0, 0);
+    taco_err_t err = taco_view_set(&view_, front, look.state, &dirty);
+    if (err != TACO_OK) {
+        Fail("could not draw the taco", err);
+        return;
+    }
+    if (look.hot != hot_) {  // the red face is a palette swap, so every pixel changes
+        hot_ = look.hot;
+        dirty = {0, 0, pack_->w, pack_->h};
+    }
+    if (dirty.w == 0) {
+        return;
+    }
+    for (unsigned y = dirty.y; y < static_cast<unsigned>(dirty.y) + dirty.h; y++) {
+        taco_rect_t row = {dirty.x, static_cast<uint16_t>(y), dirty.w, 1};
+        taco_view_rgb565(&view_, row, hot_, 0, pixels_ + static_cast<size_t>(y) * pack_->w + dirty.x);
+    }
+    lv_area_t at;
+    lv_obj_get_coords(image_, &at);
+    lv_area_t area = {at.x1 + dirty.x, at.y1 + dirty.y, at.x1 + dirty.x + dirty.w - 1, at.y1 + dirty.y + dirty.h - 1};
+    lv_obj_invalidate_area(image_, &area);
+}

@@ -430,6 +430,8 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_C6_TOUCH_AMOLED_2_16)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16)
     set(BOARD_DIR "waveshare/esp32-s3-touch-amoled-2.16")
+    # Claude Charm: the taco sprite pack rides in the assets partition
+    set(DEFAULT_ASSETS_EXTRA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/waveshare/esp32-s3-touch-amoled-2.16/charm_assets")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
@@ -1211,6 +1213,11 @@ endif()
 # on that target and keep other target builds unchanged.
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
+endif()
+# Claude Charm: components/taco is copied in by firmware/sync_to_fork.sh in the minitaco repo.
+# Board settings are not known yet when requirements are read, so this cannot depend on the board.
+if(EXISTS "${PROJECT_DIR}/components/taco/CMakeLists.txt")
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA taco)
 endif()
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}

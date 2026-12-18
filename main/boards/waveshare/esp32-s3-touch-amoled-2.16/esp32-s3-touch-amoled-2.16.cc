@@ -18,6 +18,7 @@
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
+#include "taco_character.h"
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
@@ -136,7 +137,22 @@ public:
         lv_obj_align(status_label_, LV_ALIGN_CENTER, kLabelOffset, 0);
         lv_obj_align(notification_label_, LV_ALIGN_CENTER, kLabelOffset, 0);
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+
+        // Claude Charm: the taco takes the place of the stock emoji, in the same box.
+        if (emoji_box_ != nullptr) {
+            taco_.Begin(emoji_box_, emoji_label_, emoji_image_);
+        }
     }
+
+    virtual bool SetEmotion(const char* emotion) override {
+        if (taco_.SetEmotion(emotion)) {
+            return true;
+        }
+        return SpiLcdDisplay::SetEmotion(emotion);
+    }
+
+private:
+    TacoCharacter taco_;
 };
 
 class CustomBacklight : public Backlight {
