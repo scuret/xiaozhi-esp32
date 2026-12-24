@@ -32,6 +32,9 @@ void TacoCharacter::OnTouch(lv_event_t* e) {
     lv_indev_t* indev = lv_event_get_indev(e);
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         taco_head_release(&head_);
+        if (code == LV_EVENT_RELEASED && press_far_ <= kTapSlop && lv_tick_get() - press_ms_ <= kTapMs && on_tap_) {
+            on_tap_();
+        }
         return;
     }
     if (indev == nullptr || (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING)) {
@@ -41,8 +44,14 @@ void TacoCharacter::OnTouch(lv_event_t* e) {
     lv_indev_get_point(indev, &p);
     if (code == LV_EVENT_PRESSED) {
         press_ = p;
+        press_ms_ = lv_tick_get();
+        press_far_ = 0;
         taco_head_press(&head_);
     } else {
+        int far = LV_MAX(LV_ABS(p.x - press_.x), LV_ABS(p.y - press_.y));
+        if (far > press_far_) {
+            press_far_ = far;
+        }
         taco_head_drag(&head_, p.x - press_.x, p.y - press_.y, lv_tick_get());
     }
 }
@@ -61,6 +70,12 @@ void TacoCharacter::Begin(lv_obj_t* parent, lv_obj_t* hide1, lv_obj_t* hide2) {
     spicy_ = Settings("charm").GetBool("spicy", false);
     lv_timer_create([](lv_timer_t* t) { static_cast<TacoCharacter*>(lv_timer_get_user_data(t))->Tick(); },
                     kTickMs, this);
+}
+
+void TacoCharacter::SetSpicy(bool on) {
+    if (spicy_.exchange(on) != on) {
+        Settings("charm", true).SetBool("spicy", on);
+    }
 }
 
 bool TacoCharacter::SetEmotion(const char* emotion) {
@@ -149,12 +164,13 @@ void TacoCharacter::Tick() {
 
     // Listening and speaking come from the device itself. Everything else is the last emotion set.
     int mood = mood_;
+    bool spicy = spicy_;
     DeviceState state = Application::GetInstance().GetDeviceState();
     if (state == kDeviceStateListening) {
         mood = TACO_MOOD_listen;
     } else if (state == kDeviceStateSpeaking) {
         mood = TACO_MOOD_speak;
-    } else if (spicy_) {
+    } else if (spicy) {
         mood = taco_spice(static_cast<taco_mood_t>(mood));
     }
     if (mood != shown_) {
@@ -164,7 +180,7 @@ void TacoCharacter::Tick() {
 
     taco_face_in_t in = {};
     in.mood = static_cast<taco_mood_t>(mood);
-    in.spicy = spicy_;
+    in.spicy = spicy;
     in.ms = now - mood_start_;
     in.seed = 0x5eed;
     in.loud = taco_loud_decay(loud_, BootMs() - loud_ms_);

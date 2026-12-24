@@ -1,6 +1,7 @@
 #ifndef _APPLICATION_H_
 #define _APPLICATION_H_
 
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
@@ -115,6 +116,14 @@ public:
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
+    /**
+     * Mini Taco: open the line to the server while idle, without listening, so cards, settings and a restart
+     * can reach the device between questions. Does nothing unless the device is idle and the line is closed.
+     * A failure is silent; call it again later.
+     */
+    void StayConnected();
+    /** Mini Taco: close an idle line, so the device may dim and switch itself off on battery. */
+    void RestWhenIdle();
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -140,6 +149,10 @@ private:
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
+    // Mini Taco: StayConnected's own bookkeeping.
+    std::atomic<bool> stay_pending_{false};
+    std::atomic<int64_t> stay_next_try_ms_{0};
+    int64_t stay_backoff_ms_ = 0;
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;

@@ -1,5 +1,6 @@
 // Claude Charm: draws the taco character in place of the stock emoji.
 // The decoding and the faces live in components/taco (copied from the minitaco repo; do not edit it here).
+// A tap on him is passed on (the Mini Taco starts or stops listening with it).
 // Status: builds. Never run on the board.
 #ifndef TACO_CHARACTER_H
 #define TACO_CHARACTER_H
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <lvgl.h>
 
 #include "taco_face.h"
@@ -26,9 +28,17 @@ public:
     // Any thread. Give it the audio on its way to the speaker: the speaking mouth follows its loudness.
     static void HearOutput(const int16_t* pcm, size_t samples);
 
+    // Any thread. The Spicy personality: he keeps the chili, and everyday faces swap for spicy ones. Kept across restarts.
+    void SetSpicy(bool on);
+
+    // Set before Begin. Called on the LVGL task when he is tapped: a short touch that does not move.
+    void OnTap(std::function<void()> on_tap) { on_tap_ = std::move(on_tap); }
+
 private:
     static constexpr uint32_t kTickMs = 33;
     static constexpr char kPackName[] = "taco_pack.bin";
+    static constexpr int kTapSlop = 14;        // pixels; starting value, to be tuned on the board
+    static constexpr uint32_t kTapMs = 600;
 
     void Tick();
     void OnTouch(lv_event_t* e);
@@ -45,7 +55,10 @@ private:
     std::atomic<bool> ready_{false};
     std::atomic<int> mood_{TACO_MOOD_idle};
     bool failed_ = false;
-    bool spicy_ = false;
+    std::atomic<bool> spicy_{false};
+    std::function<void()> on_tap_;
+    uint32_t press_ms_ = 0;
+    int press_far_ = 0;
     int shown_ = -1;
     int hot_ = -1;
     uint32_t mood_start_ = 0;

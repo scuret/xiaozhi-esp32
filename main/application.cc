@@ -12,6 +12,7 @@
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
 
+#include <esp_timer.h>
 #include <driver/gpio.h>
 #include <esp_log.h>
 #include <arpa/inet.h>
@@ -1434,6 +1435,47 @@ bool Application::CanEnterSleepMode() {
 
 void Application::RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback) {
     mcp_broadcast_callback_ = std::move(callback);
+}
+
+void Application::StayConnected() {
+    // Called every few seconds from the board. One try at a time, and after a failure wait longer before the
+    // next (10 s, doubling to 60 s): a try can hold the main task for several seconds when the server is away.
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (stay_pending_ || now_ms < stay_next_try_ms_) {
+        return;
+    }
+    stay_pending_ = true;
+    Schedule([this]() {
+        stay_pending_ = false;
+        if (GetDeviceState() != kDeviceStateIdle || !protocol_ || protocol_->IsAudioChannelOpened()) {
+            return;
+        }
+        // Speech that arrives on this line was not asked for by a press, so after it the device goes back to idle
+        // and does not start listening.
+        listening_mode_ = kListeningModeManualStop;
+        bool had_error = (xEventGroupGetBits(event_group_) & MAIN_EVENT_ERROR) != 0;
+        std::string old_message = last_error_message_;
+        if (protocol_->OpenAudioChannel()) {
+            stay_backoff_ms_ = 0;
+            return;
+        }
+        stay_backoff_ms_ = stay_backoff_ms_ == 0 ? 10000 : (stay_backoff_ms_ * 2 > 60000 ? 60000 : stay_backoff_ms_ * 2);
+        stay_next_try_ms_ = esp_timer_get_time() / 1000 + stay_backoff_ms_;
+        // Nobody asked for this connection, so its failure is not shown. An error that was already waiting to be
+        // shown (a press that failed a moment ago) is kept.
+        last_error_message_ = old_message;
+        if (!had_error) {
+            xEventGroupClearBits(event_group_, MAIN_EVENT_ERROR);
+        }
+    });
+}
+
+void Application::RestWhenIdle() {
+    Schedule([this]() {
+        if (GetDeviceState() == kDeviceStateIdle && protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+    });
 }
 
 void Application::SendMcpMessage(const std::string& payload) {

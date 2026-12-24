@@ -19,6 +19,11 @@
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
 #include "taco_character.h"
+#include "charm_cards.h"
+
+#include <atomic>
+#include <cJSON.h>
+#include <esp_timer.h>
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
@@ -142,7 +147,15 @@ public:
         if (emoji_box_ != nullptr) {
             taco_.Begin(emoji_box_, emoji_label_, emoji_image_);
         }
+        // Mini Taco: approval cards and reminder cards cover the taco until they are answered.
+        cards_.Begin(this, on_card_answer_);
     }
+
+    TacoCharacter& taco() { return taco_; }
+    CharmCards& cards() { return cards_; }
+    // Set before SetupUI runs.
+    void OnCardAnswer(CharmCards::AnswerFn fn) { on_card_answer_ = std::move(fn); }
+
 
     virtual bool SetEmotion(const char* emotion) override {
         if (taco_.SetEmotion(emotion)) {
@@ -153,6 +166,8 @@ public:
 
 private:
     TacoCharacter taco_;
+    CharmCards cards_;
+    CharmCards::AnswerFn on_card_answer_;
 };
 
 class CustomBacklight : public Backlight {
@@ -193,6 +208,80 @@ private:
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
+
+    // Mini Taco: the line to the server.
+    // While the Mini is on its charger the line stays open, so a reminder is spoken when it is due and a change on
+    // the admin page arrives at once. On battery the line stays open for kLingerSeconds after the last use, then
+    // closes, and the stock timer dims the screen and switches the Mini off. These are starting values: the
+    // battery cost of an open line has not been measured.
+    static constexpr int64_t kLingerSeconds = 180;
+    static constexpr int64_t kDimSeconds = 60;
+    static constexpr uint32_t kLineTickMs = 5000;
+    static constexpr uint8_t kDimBrightness = 20;
+    static constexpr uint64_t kHoldNoteUs = 500 * 1000;
+    esp_timer_handle_t hold_timer_ = nullptr;
+    std::atomic<int64_t> last_busy_s_{0};
+    std::atomic<bool> dimmed_{false};
+
+    static int64_t NowSeconds() { return esp_timer_get_time() / 1000000; }
+
+    void MarkBusy() {
+        last_busy_s_ = NowSeconds();
+        if (dimmed_.exchange(false)) {
+            GetBacklight()->RestoreBrightness();
+        }
+        power_save_timer_->WakeUp();
+    }
+
+    // Every few seconds, on the LVGL task with the display lock held, so reading the touch time needs no lock.
+    void LineTick() {
+        auto& app = Application::GetInstance();
+        DeviceState state = app.GetDeviceState();
+        if (state == kDeviceStateListening || state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
+            MarkBusy();
+            return;
+        }
+        if (state != kDeviceStateIdle || display_ == nullptr) {
+            return;  // starting, setting up Wi-Fi, pairing or updating: leave it alone
+        }
+        int64_t idle = NowSeconds() - last_busy_s_;
+        int64_t touch = lv_display_get_inactive_time(nullptr) / 1000;
+        if (touch < idle) {
+            idle = touch;
+        }
+        if (idle < kDimSeconds && dimmed_) {
+            MarkBusy();
+        }
+        if (pmic_->IsDischarging() && idle >= kLingerSeconds) {
+            app.RestWhenIdle();  // from here the stock timer dims the screen, then switches the Mini off
+            return;
+        }
+        app.StayConnected();
+        // An open line stops the stock timer, so the screen is dimmed here. It matters most on the charger, where
+        // the Mini stays on all day.
+        // The server sets the brightness again each time the line reopens, so the level is checked, not only the flag.
+        if (idle >= kDimSeconds && (!dimmed_ || GetBacklight()->brightness() != kDimBrightness)) {
+            dimmed_ = true;
+            GetBacklight()->SetBrightness(kDimBrightness);
+        }
+    }
+
+    void InitializeLineTimer() {
+        last_busy_s_ = NowSeconds();
+        {
+            DisplayLockGuard lock(display_);
+            lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->LineTick(); },
+                            kLineTickMs, this);
+        }
+        // While the side button is held, the server is told so twice a second. It then listens until the button
+        // is let go, and does not end the question at a pause the way it does after a tap.
+        esp_timer_create_args_t args = {};
+        args.callback = [](void*) {
+            Application::GetInstance().SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/hold\",\"params\":{}}");
+        };
+        args.name = "mini_hold";
+        ESP_ERROR_CHECK(esp_timer_create(&args, &hold_timer_));
+    }
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -246,24 +335,66 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
+    // Mini Taco: hold the side button to talk and let go to send. The server answers when the button is let go.
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
+        boot_button_.OnPressDown([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
                 return;
             }
-            app.ToggleChatState();
+            MarkBusy();
+            app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/hold\",\"params\":{}}");
+            app.StartListening();
+            esp_timer_stop(hold_timer_);
+            esp_timer_start_periodic(hold_timer_, kHoldNoteUs);
         });
+        boot_button_.OnPressUp([this]() {
+            esp_timer_stop(hold_timer_);
+            Application::GetInstance().StopListening();
+        });
+    }
 
-#if CONFIG_USE_DEVICE_AEC
-        boot_button_.OnDoubleClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateIdle) {
-                app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
-            }
-        });
-#endif
+    // Mini Taco: a tap on the taco starts a question, and the server ends it after a pause. A tap while he listens
+    // sends the question now, and a tap while he talks stops him.
+    void OnTacoTap() {
+        auto& app = Application::GetInstance();
+        MarkBusy();
+        switch (app.GetDeviceState()) {
+            case kDeviceStateIdle:
+                app.StartListening();
+                break;
+            case kDeviceStateListening:
+                app.StopListening();
+                break;
+            case kDeviceStateSpeaking:
+                app.Schedule([]() { Application::GetInstance().AbortSpeaking(kAbortReasonNone); });
+                break;
+            default:
+                break;
+        }
+    }
+
+    // A card was answered on the screen. The server decides what the answer does.
+    void OnCardAnswer(const std::string& id, const char* answer, bool read) {
+        MarkBusy();
+        cJSON* params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "id", id.c_str());
+        cJSON_AddStringToObject(params, "answer", answer);
+        cJSON_AddBoolToObject(params, "read", read);
+        cJSON* note = cJSON_CreateObject();
+        cJSON_AddStringToObject(note, "jsonrpc", "2.0");
+        cJSON_AddStringToObject(note, "method", "notifications/card");
+        cJSON_AddItemToObject(note, "params", params);
+        char* text = cJSON_PrintUnformatted(note);
+        cJSON_Delete(note);
+        if (text == nullptr) {
+            return;
+        }
+        auto& app = Application::GetInstance();
+        app.StayConnected();  // if the line had closed, open it first: both run in order on the main task
+        app.SendMcpMessage(text);
+        cJSON_free(text);
     }
 
     void InitializeDisplay() {
@@ -305,6 +436,8 @@ private:
         esp_lcd_panel_disp_on_off(panel, true);
         display_ = new CustomLcdDisplay(panel_io, panel,
                                         DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_->taco().OnTap([this]() { OnTacoTap(); });
+        display_->OnCardAnswer([this](const std::string& id, const char* answer, bool read) { OnCardAnswer(id, answer, read); });
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
     }
@@ -350,6 +483,32 @@ private:
                 EnterWifiConfigMode();
                 return true;
             });
+
+        // Mini Taco: the server's own tools. Claude is never given these; the Taco server calls them itself.
+        mcp_server.AddTool("self.card.show",
+            "Show a card on the screen. kind is \"confirm\" (Yes or No) or \"checkin\" (OK).",
+            PropertyList({Property("id", kPropertyTypeString), Property("kind", kPropertyTypeString),
+                          Property("title", kPropertyTypeString), Property("body", kPropertyTypeString)}),
+            [this](const PropertyList& properties) {
+                MarkBusy();
+                display_->cards().Show({properties["id"].value<std::string>(), properties["kind"].value<std::string>(),
+                                        properties["title"].value<std::string>(), properties["body"].value<std::string>()});
+                return true;
+            });
+        mcp_server.AddTool("self.card.clear",
+            "Take a card off the screen by its id. The id \"*\" takes every card away.",
+            PropertyList({Property("id", kPropertyTypeString)}),
+            [this](const PropertyList& properties) {
+                display_->cards().Clear(properties["id"].value<std::string>());
+                return true;
+            });
+        mcp_server.AddTool("self.taco.set_spicy",
+            "Switch the taco's Spicy faces on or off.",
+            PropertyList({Property("on", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                display_->taco().SetSpicy(properties["on"].value<bool>());
+                return true;
+            });
     }
 
 public:
@@ -365,6 +524,7 @@ public:
         InitializeTouch();
         InitializeButtons();
         InitializeTools();
+        InitializeLineTimer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
