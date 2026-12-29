@@ -17,7 +17,9 @@ private:
     const audio_codec_if_t* in_codec_if_ = nullptr;
     const audio_codec_gpio_if_t* gpio_if_ = nullptr;
 
-    esp_codec_dev_handle_t output_dev_ = nullptr;
+protected:
+    esp_codec_dev_handle_t output_dev_ = nullptr;  // a board may set its own volume scale
+private:
     esp_codec_dev_handle_t input_dev_ = nullptr;
     std::mutex data_if_mutex_;
     int reference_gain_channel_ = -1;

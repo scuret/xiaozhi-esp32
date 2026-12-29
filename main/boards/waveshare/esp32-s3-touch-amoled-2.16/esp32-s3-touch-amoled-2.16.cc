@@ -21,8 +21,10 @@
 #include "settings.h"
 #include "taco_character.h"
 #include "charm_cards.h"
+#include "assets/lang_config.h"
 
 #include <atomic>
+#include <cstring>
 #include <cJSON.h>
 #include <esp_timer.h>
 
@@ -165,6 +167,16 @@ public:
     void OnCardAnswer(CharmCards::AnswerFn fn) { on_card_answer_ = std::move(fn); }
 
 
+    // Mini Taco: what the child said and what the taco says are heard, not shown. Notices from the device itself,
+    // such as the pairing code, Wi-Fi setup, and an update, still show.
+    virtual void SetChatMessage(const char* role, const char* content) override {
+        if (role != nullptr && (strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0)) {
+            SpiLcdDisplay::SetChatMessage(role, "");
+            return;
+        }
+        SpiLcdDisplay::SetChatMessage(role, content);
+    }
+
     virtual bool SetEmotion(const char* emotion) override {
         if (taco_.SetEmotion(emotion)) {
             return true;
@@ -205,6 +217,30 @@ public:
         TacoCharacter::HearOutput(data.data(), data.size());
         BoxAudioCodec::OutputData(data);
     }
+
+    // Mini Taco: the stock scale runs from 50 dB below full to full, so 80 plays 10 dB down and anything under
+    // 40 is close to silent on this small speaker. This scale runs from 30 dB below full at 1 to full at 100,
+    // so the whole slider is usable: 80 plays 6 dB down and 25 plays 22 dB down. 0 is still silent.
+    // The numbers are starting values: nobody has measured the speaker.
+    static int ChipVolume(int volume) {
+        if (volume <= 0) {
+            return 0;
+        }
+        if (volume > 100) {
+            volume = 100;
+        }
+        return 40 + (volume * 60 + 50) / 100;
+    }
+    void SetOutputVolume(int volume) override {
+        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, ChipVolume(volume)));
+        AudioCodec::SetOutputVolume(volume);
+    }
+    void EnableOutput(bool enable) override {
+        BoxAudioCodec::EnableOutput(enable);
+        if (enable) {
+            esp_codec_dev_set_out_vol(output_dev_, ChipVolume(output_volume_));
+        }
+    }
 };
 
 class WaveshareEsp32s3TouchAMOLED2inch16 : public WifiBoard {
@@ -212,6 +248,8 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
     Button boot_button_;
+    Button power_button_;
+    Button volume_button_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
@@ -228,6 +266,7 @@ private:
     static constexpr uint8_t kDimBrightness = 20;
     static constexpr uint64_t kHoldNoteUs = 500 * 1000;
     esp_timer_handle_t hold_timer_ = nullptr;
+    esp_timer_handle_t volume_beep_timer_ = nullptr;
     std::atomic<int64_t> last_busy_s_{0};
     std::atomic<bool> dimmed_{false};
 
@@ -289,6 +328,19 @@ private:
         };
         args.name = "mini_hold";
         ESP_ERROR_CHECK(esp_timer_create(&args, &hold_timer_));
+        // A short sound a moment after the volume button, so the child hears the new volume.
+        esp_timer_create_args_t beep = {};
+        beep.callback = [](void*) {
+            auto& app = Application::GetInstance();
+            app.Schedule([]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.PlaySound(Lang::Sounds::OGG_POPUP);
+                }
+            });
+        };
+        beep.name = "mini_volume";
+        ESP_ERROR_CHECK(esp_timer_create(&beep, &volume_beep_timer_));
     }
 
     void InitializePowerSaveTimer() {
@@ -360,6 +412,34 @@ private:
         boot_button_.OnPressUp([this]() {
             esp_timer_stop(hold_timer_);
             Application::GetInstance().StopListening();
+        });
+
+        // Mini Taco: the PWR button. The power chip itself switches the Mini on at a press, with the processor
+        // still off, and cuts the power after a 4 second hold whatever the firmware is doing. The firmware also
+        // sees the button, so a 2 second hold says goodbye and switches off cleanly, and a short press wakes a
+        // dimmed screen. On a charger the power chip may keep the Mini on.
+        power_button_.OnClick([this]() { MarkBusy(); });
+
+        // Mini Taco: the third button, marked IO18, is the volume. Each press is one step louder, and from the
+        // loudest it goes back round to the quietest. The server keeps the volume, inside what the grown-up
+        // allows, so the press goes there and the new volume comes back through the volume tool.
+        volume_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            DeviceState state = app.GetDeviceState();
+            if (state != kDeviceStateIdle && state != kDeviceStateSpeaking && state != kDeviceStateListening) {
+                return;  // starting, setting up Wi-Fi, pairing or updating
+            }
+            MarkBusy();
+            app.StayConnected();  // if the line had closed, open it first: both run in order on the main task
+            app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/volume\",\"params\":{}}");
+            esp_timer_stop(volume_beep_timer_);
+            esp_timer_start_once(volume_beep_timer_, 700 * 1000);
+        });
+        power_button_.OnLongPress([this]() {
+            ESP_LOGI(TAG, "PWR held: switching off");
+            display_->SetChatMessage("system", "Goodbye!");
+            vTaskDelay(pdMS_TO_TICKS(900));
+            pmic_->PowerOff();
         });
     }
 
@@ -520,7 +600,8 @@ private:
     }
 
 public:
-    WaveshareEsp32s3TouchAMOLED2inch16() : boot_button_(BOOT_BUTTON_GPIO) {
+    WaveshareEsp32s3TouchAMOLED2inch16() : boot_button_(BOOT_BUTTON_GPIO), power_button_(POWER_BUTTON_GPIO, true, 2000),
+                                           volume_button_(VOLUME_BUTTON_GPIO) {
         InitializePowerSaveTimer();
         InitializeCodecI2c();
 #if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75
