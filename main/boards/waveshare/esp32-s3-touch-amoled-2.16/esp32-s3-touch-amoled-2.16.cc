@@ -1,5 +1,6 @@
 #include "wifi_board.h"
 #include "display/lcd_display.h"
+#include "lvgl_theme.h"
 #include "esp_lcd_co5300.h"
 
 #include "codecs/box_audio_codec.h"
@@ -116,6 +117,13 @@ public:
                         width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy) {
         // Note: UI customization should be done in SetupUI(), not in constructor
         // to ensure lvgl objects are created before accessing them
+
+        // Mini Taco: the screen is always black with white text, so the taco's
+        // own black background runs edge to edge. Whatever theme was stored is ignored.
+        auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
+        if (dark != nullptr) {
+            current_theme_ = dark;
+        }
     }
 
     virtual void SetupUI() override {
