@@ -29,6 +29,8 @@ public:
     void Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hooks);
     // Any thread. Kept across restarts.
     void SetEnabled(bool on);
+    // Any thread. While set, a touch teaches it nothing: the screen is dark, and the touch may be a pocket.
+    void IgnoreTouch(bool on) { ignore_touch_ = on; }
     bool found() const { return found_; }
 
 private:
@@ -45,6 +47,7 @@ private:
     bool face_down_ = false;
     int errors_ = 0;
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> ignore_touch_{false};
 };
 
 #endif

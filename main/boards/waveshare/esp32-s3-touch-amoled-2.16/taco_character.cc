@@ -159,6 +159,9 @@ bool TacoCharacter::Load() {
 
 // Runs on the LVGL task, with the display lock held.
 void TacoCharacter::Tick() {
+    if (paused_) {
+        return;
+    }
     uint32_t now = lv_tick_get();
     if (!ready_) {
         if (failed_ || (last_try_ != 0 && now - last_try_ < 1000)) {

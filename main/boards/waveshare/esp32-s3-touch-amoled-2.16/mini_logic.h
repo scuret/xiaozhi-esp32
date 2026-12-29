@@ -1,5 +1,5 @@
-// Mini Taco: the thinking behind shake and tilt play and the wake-up alarm, kept apart from the chips so it can be
-// tested on a computer. Nothing in this file touches hardware.
+// Mini Taco: the thinking behind shake and tilt play, the wake-up alarm, the screen's sleep, and the volume bars,
+// kept apart from the chips and the screen so it can be tested on a computer. Nothing in this file touches hardware.
 // Status: tested on a computer. Never run on the board, and every threshold is a starting value.
 #ifndef MINI_LOGIC_H
 #define MINI_LOGIC_H
@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <ctime>
+#include <string>
 
 namespace mini {
 
@@ -197,6 +198,107 @@ inline AlarmNow AlarmAt(const Alarm& a, int wday, int second_of_day) {
     }
     return best;
 }
+
+// ---------- The screen's sleep ----------
+// After a minute with nothing happening the screen goes dark. The Mini stays on and connected: this is not "off".
+// A dark screen ignores every touch, because the Mini may be in a pocket. Only a side button lights it again, and
+// that press does nothing else. Things that need the child light it by themselves: the alarm, a new card, Taco
+// starting to speak. Times are milliseconds since the Mini started.
+constexpr int64_t kScreenSleepMs = 60 * 1000;     // idle for this long, the screen sleeps
+constexpr int64_t kScreenReadMs = 5 * 60 * 1000;  // the same, while something waits on the screen to be read
+
+class ScreenSleep {
+public:
+    enum class Do { kNothing, kSleep, kWake };
+    struct Now {
+        bool busy = false;     // listening, speaking, connecting, the alarm, a pairing code, an update: never sleep
+        bool reading = false;  // a card or the Wi-Fi screen is waiting: sleep later, but not never
+    };
+
+    // The Mini started, or came back from "off": awake, with the minute starting now.
+    void Start(int64_t now_ms) {
+        asleep_ = false;
+        last_ms_ = now_ms;
+    }
+    bool asleep() const { return asleep_; }
+    // How long since anything happened.
+    int64_t idle_ms(int64_t now_ms) const { return now_ms - last_ms_; }
+
+    // A finger on the screen. While the screen sleeps it counts for nothing, and this returns false.
+    bool Touch(int64_t now_ms) {
+        if (asleep_) return false;
+        last_ms_ = now_ms;
+        return true;
+    }
+    // A side button. True when the screen was asleep: the press woke it, and the caller must do nothing else with it.
+    bool Button(int64_t now_ms) {
+        bool woke = asleep_;
+        asleep_ = false;
+        last_ms_ = now_ms;
+        return woke;
+    }
+    // Something that needs the child arrived (a new card, the alarm). True when it woke the screen.
+    bool Attention(int64_t now_ms) { return Button(now_ms); }
+    // Use that is not a touch or a button (a shake, a picture from the server). It restarts the minute but never
+    // lights a dark screen.
+    void Activity(int64_t now_ms) { last_ms_ = now_ms; }
+
+    // Call a few times a second. Says when to darken the screen and when to light it.
+    Do Tick(int64_t now_ms, const Now& in) {
+        if (in.busy) {
+            last_ms_ = now_ms;
+            if (asleep_) {
+                asleep_ = false;
+                return Do::kWake;
+            }
+            return Do::kNothing;
+        }
+        if (asleep_) return Do::kNothing;
+        if (now_ms - last_ms_ >= (in.reading ? kScreenReadMs : kScreenSleepMs)) {
+            asleep_ = true;
+            return Do::kSleep;
+        }
+        return Do::kNothing;
+    }
+
+private:
+    bool asleep_ = false;
+    int64_t last_ms_ = 0;
+};
+
+// Cards the Mini has been sent before. The server sends every waiting card again each time the line reopens, and
+// only a card that is new should light a sleeping screen.
+class SeenIds {
+public:
+    // True the first time an id is given. Remembers the last kKeep.
+    bool Add(const std::string& id) {
+        for (const auto& known : ids_) {
+            if (!known.empty() && known == id) return false;
+        }
+        ids_[next_] = id;
+        next_ = (next_ + 1) % kKeep;
+        return true;
+    }
+
+private:
+    static constexpr int kKeep = 32;
+    std::string ids_[kKeep];
+    int next_ = 0;
+};
+
+// ---------- The volume bars ----------
+constexpr int kVolumeBars = 5;
+// The server says how many bars to light, because only it knows the loudest a grown-up allows. Until it has said,
+// the bars are worked out from the volume number: 0 lights none, and each further fifth of the scale lights one more.
+inline int BarsFromVolume(int volume, int count = kVolumeBars) {
+    if (count < 1) count = 1;
+    if (volume <= 0) return 0;
+    if (volume > 100) volume = 100;
+    return (volume * count + 99) / 100;
+}
+// What the server sent, made safe to draw: 1 to 5 bars, and no more lit than there are.
+inline int ClampBarCount(int count) { return count < 1 ? 1 : count > kVolumeBars ? kVolumeBars : count; }
+inline int ClampBarLevel(int level, int count) { return level < 0 ? 0 : level > ClampBarCount(count) ? ClampBarCount(count) : level; }
 
 // ---------- The clock chip (PCF85063): seven bytes from register 4 ----------
 inline uint8_t ToBcd(int v) { return static_cast<uint8_t>(((v / 10) << 4) | (v % 10)); }

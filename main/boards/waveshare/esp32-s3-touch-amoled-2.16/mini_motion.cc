@@ -62,7 +62,7 @@ void MiniMotion::Tick() {
     }
     errors_ = 0;
     auto axis = [&raw](int i) { return static_cast<int16_t>(raw[i] | (raw[i + 1] << 8)) / kPerG; };
-    bool touched = lv_display_get_inactive_time(nullptr) < 300;
+    bool touched = !ignore_touch_ && lv_display_get_inactive_time(nullptr) < 300;
     auto out = sense_.Feed(axis(0), axis(2), axis(4), lv_tick_get(), touched);
 
     auto learned = sense_.learned();

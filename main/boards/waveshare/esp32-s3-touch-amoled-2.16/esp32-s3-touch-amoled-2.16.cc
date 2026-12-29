@@ -25,11 +25,13 @@
 #include "mini_story.h"
 #include "mini_motion.h"
 #include "mini_alarm.h"
+#include "mini_logic.h"
 #include "assets/lang_config.h"
 
 #include <algorithm>
 #include <atomic>
 #include <expected>
+#include <mutex>
 #include <cstring>
 #include <cJSON.h>
 #include <esp_timer.h>
@@ -186,6 +188,31 @@ public:
         lv_obj_set_style_bg_opa(warm_, LV_OPA_20, 0);
         lv_obj_remove_flag(warm_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
+        BuildVolume();
+    }
+
+    // Any thread. The volume as a picture: a speaker, and `count` bars with `level` of them lit, for `ms`.
+    // No words and no numbers, so a child who cannot read yet can use it. Nothing shows while the screen is dark.
+    void ShowVolume(int level, int count, uint32_t ms) {
+        DisplayLockGuard lock(this);
+        if (volume_box_ == nullptr || dark_) {
+            return;
+        }
+        count = mini::ClampBarCount(count);
+        level = mini::ClampBarLevel(level, count);
+        for (int i = 0; i < mini::kVolumeBars; i++) {
+            if (i < count) {
+                lv_obj_remove_flag(volume_bar_[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(volume_bar_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+            lv_obj_set_style_bg_color(volume_bar_[i], i < level ? lv_color_white() : lv_color_hex(kBarUnlit), 0);
+        }
+        lv_obj_remove_flag(volume_box_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(volume_box_);
+        lv_timer_set_period(volume_timer_, ms);
+        lv_timer_reset(volume_timer_);
+        lv_timer_resume(volume_timer_);
     }
 
     // Any thread. Bedtime: the amber wash, and a sleepy resting face.
@@ -202,10 +229,12 @@ public:
             lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    // LVGL task. "Off" on the charger: a black cover over everything that also swallows every touch.
-    void SetAsleep(bool asleep) {
+    // Display lock held. A dark screen: a black cover over everything that also swallows every touch, the panel
+    // switched off, and the taco not drawn. "Off" on the charger and the screen's sleep both use it. The board
+    // decides when, and sets the brightness.
+    void SetDark(bool dark) {
         if (cover_ == nullptr) {
-            if (!asleep) {
+            if (!dark) {
                 return;
             }
             cover_ = lv_obj_create(lv_layer_sys());
@@ -214,13 +243,29 @@ public:
             lv_obj_set_style_bg_color(cover_, lv_color_black(), 0);
             lv_obj_set_style_bg_opa(cover_, LV_OPA_COVER, 0);
             lv_obj_add_flag(cover_, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(cover_, LV_OBJ_FLAG_HIDDEN);
         }
-        if (asleep) {
+        if (dark == dark_) {
+            return;
+        }
+        dark_ = dark;
+        taco_.SetPaused(dark);
+        if (dark) {
+            HideVolume();
             lv_obj_remove_flag(cover_, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(cover_, LV_OBJ_FLAG_HIDDEN);
+            // A finger already on the glass when the screen lights must not land on whatever is under it.
+            for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
+                lv_indev_wait_release(indev);
+            }
+        }
+        if (kPanelOffWhenDark) {
+            esp_lcd_panel_disp_on_off(panel_, !dark);
         }
     }
+    // Display lock held.
+    bool dark() const { return dark_; }
     // LVGL task. Lying on its screen: a sleepy resting face.
     void SetFaceDown(bool down) {
         face_down_ = down;
@@ -260,6 +305,90 @@ public:
     }
 
 private:
+    // The panel's own display-off command while the screen is dark. Never tried on the board: if the screen does not
+    // come back after a sleep, set this to false. The black cover and brightness 0 still make it dark.
+    static constexpr bool kPanelOffWhenDark = true;
+    static constexpr uint32_t kBarUnlit = 0x3A3A3A;
+
+    // The volume picture, on the top layer so it shows over a card or a story picture. Drawn from plain shapes,
+    // so it needs no font.
+    void BuildVolume() {
+        constexpr int kBarW = 30, kBarGap = 12, kBarMin = 28, kBarStep = 16;
+        constexpr int kBarMax = kBarMin + kBarStep * (mini::kVolumeBars - 1);
+        constexpr int kSpeakerW = 58, kSpeakerH = 76, kSpeakerGap = 26, kPad = 26, kBorder = 3;
+        constexpr int kBarsW = mini::kVolumeBars * kBarW + (mini::kVolumeBars - 1) * kBarGap;
+        volume_box_ = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(volume_box_);
+        lv_obj_set_size(volume_box_, kPad * 2 + kSpeakerW + kSpeakerGap + kBarsW, kPad * 2 + kBarMax);
+        lv_obj_align(volume_box_, LV_ALIGN_BOTTOM_MID, 0, -44);
+        lv_obj_set_style_bg_color(volume_box_, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(volume_box_, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(volume_box_, 32, 0);
+        lv_obj_set_style_border_color(volume_box_, lv_color_white(), 0);
+        lv_obj_set_style_border_width(volume_box_, kBorder, 0);
+        lv_obj_set_style_border_opa(volume_box_, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(volume_box_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(volume_box_, LV_OBJ_FLAG_SCROLLABLE);
+        // Children are placed from the inside of the border.
+        const int left = kPad - kBorder, top = kPad - kBorder;
+        lv_obj_t* speaker = lv_obj_create(volume_box_);
+        lv_obj_remove_style_all(speaker);
+        lv_obj_set_size(speaker, kSpeakerW, kSpeakerH);
+        lv_obj_set_pos(speaker, left, top + (kBarMax - kSpeakerH) / 2);
+        lv_obj_remove_flag(speaker, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(speaker, DrawSpeaker, LV_EVENT_DRAW_MAIN, nullptr);
+        for (int i = 0; i < mini::kVolumeBars; i++) {
+            int height = kBarMin + kBarStep * i;
+            lv_obj_t* bar = lv_obj_create(volume_box_);
+            lv_obj_remove_style_all(bar);
+            lv_obj_set_size(bar, kBarW, height);
+            lv_obj_set_pos(bar, left + kSpeakerW + kSpeakerGap + i * (kBarW + kBarGap), top + kBarMax - height);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(kBarUnlit), 0);
+            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(bar, 6, 0);
+            lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+            volume_bar_[i] = bar;
+        }
+        lv_obj_add_flag(volume_box_, LV_OBJ_FLAG_HIDDEN);
+        volume_timer_ = lv_timer_create([](lv_timer_t* t) { static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t))->HideVolume(); },
+                                        2000, this);
+        lv_timer_pause(volume_timer_);
+    }
+    // Display lock held.
+    void HideVolume() {
+        if (volume_box_ != nullptr) {
+            lv_obj_add_flag(volume_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_timer_pause(volume_timer_);
+        }
+    }
+    // A loudspeaker seen from the side: a small box with a cone opening to the right.
+    static void DrawSpeaker(lv_event_t* e) {
+        lv_obj_t* obj = lv_event_get_target_obj(e);
+        lv_layer_t* layer = lv_event_get_layer(e);
+        lv_area_t a;
+        lv_obj_get_coords(obj, &a);
+        const int32_t width = lv_area_get_width(&a), height = lv_area_get_height(&a);
+        const int32_t mid = a.y1 + height / 2, box_w = width * 2 / 5, box_half = height / 5;
+        lv_draw_rect_dsc_t box;
+        lv_draw_rect_dsc_init(&box);
+        box.bg_color = lv_color_white();
+        box.bg_opa = LV_OPA_COVER;
+        box.radius = 4;
+        lv_area_t box_area = {a.x1, mid - box_half, a.x1 + box_w, mid + box_half};
+        lv_draw_rect(layer, &box, &box_area);
+        lv_draw_triangle_dsc_t cone;
+        lv_draw_triangle_dsc_init(&cone);
+        cone.color = lv_color_white();
+        cone.opa = LV_OPA_COVER;
+        const int32_t x0 = a.x1 + box_w - 4, x1 = a.x2;
+        cone.p[0].x = x0; cone.p[0].y = mid - box_half;
+        cone.p[1].x = x1; cone.p[1].y = a.y1;
+        cone.p[2].x = x1; cone.p[2].y = a.y2;
+        lv_draw_triangle(layer, &cone);
+        cone.p[1].x = x0; cone.p[1].y = mid + box_half;
+        lv_draw_triangle(layer, &cone);
+    }
+
     TacoCharacter taco_;
     CharmCards cards_;
     CharmCards::AnswerFn on_card_answer_;
@@ -272,6 +401,10 @@ private:
     std::atomic<bool> bedtime_{false};
     std::atomic<bool> face_down_{false};
     lv_obj_t* cover_ = nullptr;
+    bool dark_ = false;  // display lock
+    lv_obj_t* volume_box_ = nullptr;
+    lv_obj_t* volume_bar_[mini::kVolumeBars] = {};
+    lv_timer_t* volume_timer_ = nullptr;
 };
 
 class CustomBacklight : public Backlight {
@@ -342,23 +475,38 @@ private:
     // Mini Taco: the line to the server.
     // While the Mini is on its charger the line stays open, so a reminder is spoken when it is due and a change on
     // the admin page arrives at once. On battery the line stays open for kLingerSeconds after the last use, then
-    // closes, and the stock timer dims the screen and switches the Mini off. These are starting values: the
-    // battery cost of an open line has not been measured.
+    // closes, and the stock timer switches the Mini off. These are starting values: the battery cost of an open
+    // line has not been measured.
     static constexpr int64_t kLingerSeconds = 180;
-    static constexpr int64_t kDimSeconds = 60;
     static constexpr uint32_t kLineTickMs = 5000;
-    static constexpr uint8_t kDimBrightness = 20;
+    static constexpr uint32_t kScreenTickMs = 250;
+    // The volume bars stay this long after a press, and this long after the new volume arrives.
+    static constexpr uint32_t kVolumePressMs = 1500;
+    static constexpr uint32_t kVolumeShownMs = 2000;
     static constexpr uint64_t kHoldNoteUs = 500 * 1000;
     esp_timer_handle_t hold_timer_ = nullptr;
     esp_timer_handle_t volume_beep_timer_ = nullptr;
     bool no_internet_shown_ = false;
     static constexpr const char* kDictateStartNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{\"start\":true}}";
     static constexpr const char* kDictateNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{}}";
-    std::atomic<int64_t> last_busy_s_{0};
-    std::atomic<bool> dimmed_{false};
-    // Mini Taco: "off" while on the charger. The power chip will not cut the power with USB in, so the Mini goes
-    // dark and deaf until PWR or the volume button is pressed. The wake-up alarm still rings.
-    std::atomic<bool> asleep_{false};
+    // Mini Taco: two kinds of dark. They are separate states, and only the dark screen itself is shared.
+    //
+    // "Off" (off_): PWR was held while on the charger. The power chip will not cut the power with USB in, so the
+    // Mini goes dark and deaf and closes its line until a side button is pressed. The wake-up alarm still rings.
+    //
+    // The screen's sleep (sleep_): mini::kScreenSleepMs passed with nothing happening. Only the screen is dark.
+    // The Mini stays on its line, and a new card, the alarm, or Taco speaking lights the screen again. A touch does
+    // nothing, because the Mini may be in a pocket. A side button lights it, and that press does nothing else.
+    // mini_logic.h decides when to sleep and wake, and ScreenTick carries it out.
+    std::atomic<bool> off_{false};
+    std::mutex sleep_mutex_;
+    mini::ScreenSleep sleep_;   // guarded by sleep_mutex_
+    mini::SeenIds seen_cards_;  // guarded by sleep_mutex_
+    std::atomic<bool> boot_swallowed_{false};
+    // The volume bars as the server last gave them. Until it has, they are worked out from the volume number.
+    std::atomic<int> volume_level_{0};
+    std::atomic<int> volume_count_{mini::kVolumeBars};
+    std::atomic<bool> server_bars_{false};
     // The PWR key as the power chip itself reports it, read over I2C. This does not depend on pin 16.
     MiniI2c key_i2c_;
     bool key_ok_ = false;
@@ -367,42 +515,137 @@ private:
     // Mini Taco: shake and tilt play, and the wake-up alarm with the clock chip.
     MiniMotion motion_;
     MiniAlarm alarm_;
-    bool face_down_ = false;  // LVGL task only
+    std::atomic<bool> face_down_{false};
     static constexpr uint8_t kFaceDownBrightness = 1;
     static constexpr uint32_t kDizzyMs = 2500;
 
-    static int64_t NowSeconds() { return esp_timer_get_time() / 1000000; }
+    static int64_t NowMs() { return esp_timer_get_time() / 1000; }
 
+    bool ScreenAsleep() {
+        std::lock_guard<std::mutex> lock(sleep_mutex_);
+        return sleep_.asleep();
+    }
+
+    // Any task. Use of the Mini that is not a button: it restarts the idle minute and the stock power timer.
+    // It never lights a dark screen.
     void MarkBusy() {
-        if (asleep_) {
+        if (off_) {
             return;
         }
-        last_busy_s_ = NowSeconds();
-        if (dimmed_.exchange(false)) {
-            GetBacklight()->RestoreBrightness();
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            sleep_.Activity(NowMs());
         }
         power_save_timer_->WakeUp();
     }
 
-    // Every few seconds, on the LVGL task with the display lock held, so reading the touch time needs no lock.
-    void LineTick() {
-        auto& app = Application::GetInstance();
-        DeviceState state = app.GetDeviceState();
-        if (alarm_.showing()) {
-            // The wake-up light sets the brightness itself, and the Mini must not doze off under it.
-            last_busy_s_ = NowSeconds();
-            power_save_timer_->WakeUp();
+    // Any task. Makes the screen match the two states: dark while "off" or asleep, lit otherwise.
+    void ApplyScreen() {
+        DisplayLockGuard lock(display_);
+        bool dark = off_ || ScreenAsleep();
+        display_->SetDark(dark);
+        motion_.IgnoreTouch(dark);
+        if (dark) {
+            GetBacklight()->SetBrightness(0);
+        } else if (alarm_.showing()) {
+            // the wake-up light sets the brightness itself
+        } else if (face_down_) {
+            GetBacklight()->SetBrightness(kFaceDownBrightness);
+        } else {
+            GetBacklight()->RestoreBrightness();
+        }
+    }
+
+    // Any task. Something that needs the child arrived: light the screen if it sleeps. This is not a way out of "off".
+    void WakeScreen() {
+        if (off_) {
             return;
         }
-        if (asleep_) {
-            power_save_timer_->WakeUp();  // on the charger the stock timer must not try to cut the power
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            sleep_.Attention(NowMs());
+        }
+        power_save_timer_->WakeUp();
+        ApplyScreen();
+    }
+
+    // Every side button comes here first. True when the Mini was "off" or its screen was asleep: the press lit it,
+    // and the caller must do nothing else with that press.
+    bool WakeByButton() {
+        if (off_) {
+            SwitchOn();
+            return true;
+        }
+        bool woke;
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            woke = sleep_.Button(NowMs());
+        }
+        if (!woke) {
+            return false;
+        }
+        ESP_LOGI(TAG, "screen awake (a button)");
+        power_save_timer_->WakeUp();
+        Application::GetInstance().Schedule([this]() { ApplyScreen(); });
+        return true;
+    }
+
+    // A few times a second, on the LVGL task with the display lock held: the screen's sleep.
+    // What keeps the screen lit is decided here, and mini::ScreenSleep does the timing.
+    void ScreenTick() {
+        if (off_) {
             if (GetBacklight()->brightness() != 0) {
                 GetBacklight()->SetBrightness(0);  // the server may have set it since
             }
             return;
         }
+        DeviceState state = Application::GetInstance().GetDeviceState();
+        bool wifi_open = display_->wifi().IsOpen();
+        // Away from home the network list can wait for hours, so waiting for Wi-Fi holds the screen only as long as
+        // a card does.
+        bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
+        mini::ScreenSleep::Now in;
+        // Never sleep under the alarm, or in any state but idle: listening, speaking, connecting, starting, showing
+        // a pairing code, or updating. The seconds between a question and its answer are idle, and far under a minute.
+        in.busy = alarm_.showing() || (state != kDeviceStateIdle && !waiting_for_wifi);
+        in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi;
+        int64_t now = NowMs();
+        mini::ScreenSleep::Do what;
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            if (lv_display_get_inactive_time(nullptr) < kScreenTickMs + 100) {
+                sleep_.Touch(now);  // counts for nothing while the screen sleeps
+            }
+            what = sleep_.Tick(now, in);
+        }
+        if (what != mini::ScreenSleep::Do::kNothing) {
+            ESP_LOGI(TAG, "%s", what == mini::ScreenSleep::Do::kSleep ? "screen asleep until a side button" : "screen awake");
+            ApplyScreen();
+            return;
+        }
+        // The server may set the brightness while the screen sleeps, and a wake can land in the middle of a fade.
+        uint8_t level = GetBacklight()->brightness();
+        if (display_->dark()) {
+            if (level != 0) {
+                GetBacklight()->SetBrightness(0);
+            }
+        } else if (level == 0 && !alarm_.showing()) {
+            ApplyScreen();
+        }
+    }
+
+    // Every few seconds, on the LVGL task with the display lock held: the line to the server.
+    void LineTick() {
+        auto& app = Application::GetInstance();
+        DeviceState state = app.GetDeviceState();
+        if (alarm_.showing() || off_) {
+            // The Mini must not doze off under the wake-up light, and on the charger the stock timer must not try to
+            // cut the power.
+            power_save_timer_->WakeUp();
+            return;
+        }
         if (state == kDeviceStateListening || state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
-            MarkBusy();
+            power_save_timer_->WakeUp();  // ScreenTick counts these as use
             return;
         }
         if (state != kDeviceStateIdle || display_ == nullptr) {
@@ -416,37 +659,31 @@ private:
             no_internet_shown_ = stuck;
             display_->SetChatMessage("system", stuck ? "This Wi-Fi is not letting me online. It may need a web sign-in. Tap the Wi-Fi icon to pick another." : "");
         }
-        int64_t idle = NowSeconds() - last_busy_s_;
-        int64_t touch = lv_display_get_inactive_time(nullptr) / 1000;
-        if (touch < idle) {
-            idle = touch;
-        }
-        if (idle < kDimSeconds && dimmed_ && !face_down_) {
-            MarkBusy();
+        // Idle is counted the way the screen's sleep counts it, so a touch on a dark screen in a pocket does not
+        // keep the line open or the Mini switched on.
+        int64_t idle;
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            idle = sleep_.idle_ms(NowMs()) / 1000;
         }
         if (pmic_->IsDischarging() && idle >= kLingerSeconds) {
-            app.RestWhenIdle();  // from here the stock timer dims the screen, then switches the Mini off
+            app.RestWhenIdle();  // from here the stock timer switches the Mini off
             return;
         }
         app.StayConnected();
-        // An open line stops the stock timer, so the screen is dimmed here. It matters most on the charger, where
-        // the Mini stays on all day.
-        // The server sets the brightness again each time the line reopens, so the level is checked, not only the flag.
-        if (face_down_) {
-            return;  // lying on its screen: it is already dark
-        }
-        if (idle >= kDimSeconds && (!dimmed_ || GetBacklight()->brightness() != kDimBrightness)) {
-            dimmed_ = true;
-            GetBacklight()->SetBrightness(kDimBrightness);
-        }
     }
 
     void InitializeLineTimer() {
-        last_busy_s_ = NowSeconds();
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            sleep_.Start(NowMs());
+        }
         {
             DisplayLockGuard lock(display_);
             lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->LineTick(); },
                             kLineTickMs, this);
+            lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->ScreenTick(); },
+                            kScreenTickMs, this);
             lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->KeyTick(); },
                             150, this);
             // Mini Taco: while a Wi-Fi password is being spoken, the server is told so three times a second, on
@@ -468,31 +705,36 @@ private:
         };
         args.name = "mini_hold";
         ESP_ERROR_CHECK(esp_timer_create(&args, &hold_timer_));
-        // A short sound a moment after the volume button, so the child hears the new volume.
+        // A short sound a moment after the volume button, so the child hears the new volume. The bars are shown
+        // again then, which also covers a server that never says how many to light.
         esp_timer_create_args_t beep = {};
-        beep.callback = [](void*) {
-            auto& app = Application::GetInstance();
-            app.Schedule([]() {
+        beep.callback = [](void* arg) {
+            auto self = static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(arg);
+            Application::GetInstance().Schedule([self]() {
                 auto& app = Application::GetInstance();
-                auto& board = Board::GetInstance();
-                board.GetDisplay()->ShowNotification("Volume " + std::to_string(board.GetAudioCodec()->output_volume()), 2000);
+                self->ShowVolume(kVolumeShownMs);
                 if (app.GetDeviceState() == kDeviceStateIdle) {
                     app.PlaySound(Lang::Sounds::OGG_POPUP);
                 }
             });
         };
+        beep.arg = this;
         beep.name = "mini_volume";
         ESP_ERROR_CHECK(esp_timer_create(&beep, &volume_beep_timer_));
     }
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
+        // Mini Taco: by the time the stock timer dims the screen it is nearly always asleep already. A dark screen
+        // stays dark.
         power_save_timer_->OnEnterSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(20); });
+            if (!off_ && !ScreenAsleep()) {
+                GetBacklight()->SetBrightness(20);
+            } });
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
-            GetBacklight()->RestoreBrightness(); });
+            ApplyScreen(); });
         power_save_timer_->OnShutdownRequest([this](){ 
             pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(true);
@@ -553,12 +795,13 @@ private:
     void InitializeButtons() {
         boot_button_.OnPressDown([this]() {
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
+            // A press that lights a dark screen does only that, and so does letting go of it.
+            boot_swallowed_ = WakeByButton();
+            if (boot_swallowed_) {
                 return;
             }
-            if (asleep_) {
-                Wake();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
                 return;
             }
             MarkBusy();
@@ -568,32 +811,34 @@ private:
             esp_timer_start_periodic(hold_timer_, kHoldNoteUs);
         });
         boot_button_.OnPressUp([this]() {
+            if (boot_swallowed_.exchange(false)) {
+                return;
+            }
             esp_timer_stop(hold_timer_);
             Application::GetInstance().StopListening();
         });
 
         // Mini Taco: the PWR button. The power chip itself switches the Mini on at a press, with the processor
         // still off, and cuts the power after a 4 second hold whatever the firmware is doing. The firmware also
-        // sees the button, so a 2 second hold says goodbye and switches off cleanly, and a short press wakes a
-        // dimmed screen. On a charger the power chip may keep the Mini on.
+        // sees the button, so a 2 second hold says goodbye and switches off cleanly, and a short press lights a
+        // sleeping screen. On a charger the power chip may keep the Mini on.
         power_button_.OnClick([this]() { OnPwrClick("pin"); });
 
         // Mini Taco: the third button, marked IO18, is the volume. Each press is one step louder, and from the
         // loudest it goes back round to the quietest. The server keeps the volume, inside what the grown-up
         // allows, so the press goes there and the new volume comes back through the volume tool.
         volume_button_.OnClick([this]() {
+            if (WakeByButton()) {
+                return;  // the screen was dark: this press lit it and does not change the volume
+            }
             auto& app = Application::GetInstance();
             DeviceState state = app.GetDeviceState();
             if (state != kDeviceStateIdle && state != kDeviceStateSpeaking && state != kDeviceStateListening) {
                 return;  // starting, setting up Wi-Fi, pairing or updating
             }
-            if (asleep_) {
-                Wake();
-                return;
-            }
             MarkBusy();
-            // Something to see at once, so a press is never silent. The number follows when the server answers.
-            display_->ShowNotification("Volume", 1500);
+            // The bars show at once, so a press is never silent. How many are lit follows when the server answers.
+            ShowVolume(kVolumePressMs);
             app.StayConnected();  // if the line had closed, open it first: both run in order on the main task
             app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/volume\",\"params\":{}}");
             esp_timer_stop(volume_beep_timer_);
@@ -612,10 +857,8 @@ private:
         pwr_click_ms_ = now;
         ESP_LOGI(TAG, "PWR pressed (%s)", via);
         ButtonNote("pwr", via);
-        if (asleep_) {
-            Wake();
-        } else {
-            MarkBusy();
+        if (!WakeByButton()) {
+            MarkBusy();  // awake already: the press only restarts the idle minute
         }
     }
     void OnPwrHold(const char* via) {
@@ -626,9 +869,8 @@ private:
         pwr_hold_ms_ = now;
         ESP_LOGI(TAG, "PWR held (%s)", via);
         ButtonNote("pwr_hold", via);
-        if (asleep_) {
-            Wake();
-            return;
+        if (WakeByButton()) {
+            return;  // the screen was dark: this hold lit it, and the next one says goodbye
         }
         Application::GetInstance().Schedule([this]() {
             auto& app = Application::GetInstance();
@@ -644,34 +886,39 @@ private:
                 pmic_->PowerOff();
                 vTaskDelay(pdMS_TO_TICKS(1500));  // still here: the power chip kept the Mini on
             }
-            Sleep();
+            SwitchOff();
         });
     }
-    // Main task. "Off" while the power stays on: dark, deaf, and off the line.
-    void Sleep() {
-        ESP_LOGI(TAG, "asleep until PWR or the volume button");
-        asleep_ = true;
-        dimmed_ = false;
+    // Main task. "Off" while the power stays on: dark, deaf, and off the line. This is not the screen's sleep.
+    void SwitchOff() {
+        ESP_LOGI(TAG, "off until a side button");
+        off_ = true;
         Application::GetInstance().RestWhenIdle();
-        {
-            DisplayLockGuard lock(display_);
-            display_->SetAsleep(true);
-        }
-        GetBacklight()->SetBrightness(0);
+        ApplyScreen();
     }
-    void Wake() {
-        if (!asleep_.exchange(false)) {
+    // Any task. Back from "off", with the screen lit and its idle minute starting now.
+    void SwitchOn() {
+        if (!off_.exchange(false)) {
             return;
         }
-        ESP_LOGI(TAG, "awake");
+        ESP_LOGI(TAG, "on again");
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            sleep_.Start(NowMs());
+        }
         Application::GetInstance().Schedule([this]() {
-            {
-                DisplayLockGuard lock(display_);
-                display_->SetAsleep(false);
-            }
-            GetBacklight()->RestoreBrightness();
-            MarkBusy();
+            ApplyScreen();
+            power_save_timer_->WakeUp();
         });
+    }
+    // Any task. The volume bars, as the server last gave them, or worked out from the volume number until it has.
+    void ShowVolume(uint32_t ms) {
+        int count = volume_count_, level = volume_level_;
+        if (!server_bars_) {
+            count = mini::kVolumeBars;
+            level = mini::BarsFromVolume(GetAudioCodec()->output_volume(), count);
+        }
+        display_->ShowVolume(level, count, ms);
     }
     // LVGL task, a few times a second: what the power chip saw on its PWR key since the last look.
     void KeyTick() {
@@ -698,8 +945,8 @@ private:
     // sends the question now, and a tap while he talks stops him.
     void OnTacoTap() {
         auto& app = Application::GetInstance();
-        if (asleep_) {
-            return;
+        if (off_ || ScreenAsleep()) {
+            return;  // the dark screen's cover takes every touch first, so this is only a second lock on the door
         }
         MarkBusy();
         switch (app.GetDeviceState()) {
@@ -721,48 +968,46 @@ private:
     void InitializeMotionAndAlarm() {
         motion_.Begin(i2c_bus_, display_, {
             .shake = [this]() {
-                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                // Not while the screen is dark: a Mini in a pocket or a bag is shaken all day.
+                if (off_ || ScreenAsleep() || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     return;
                 }
                 MarkBusy();
                 display_->taco().Flash("silly", kDizzyMs);  // "silly" is his dizzy face
             },
-            .pickup = [this]() {
-                // Wake a dimmed screen. Nothing else: a Mini riding in a bag must still be able to switch itself off.
-                if (dimmed_ && !face_down_) {
-                    MarkBusy();
-                }
-            },
+            // Being picked up does nothing. It used to brighten a dimmed screen, but movement must not light a
+            // sleeping one: a Mini riding in a pocket moves all the time.
+            .pickup = nullptr,
             .face_down = [this](bool down) {
+                // Nearly dark while it lies on its screen, and back when it is turned over. A sleeping screen
+                // stays asleep either way.
                 face_down_ = down;
                 display_->SetFaceDown(down);
-                if (alarm_.showing()) {
-                    return;
-                }
-                if (down) {
-                    dimmed_ = true;
-                    GetBacklight()->SetBrightness(kFaceDownBrightness);
-                } else {
-                    dimmed_ = true;  // so MarkBusy brings the brightness back
-                    MarkBusy();
+                if (!alarm_.showing()) {
+                    ApplyScreen();
                 }
             },
             .lean = [this](int deg) { display_->taco().Lean(deg); },
         });
         alarm_.Begin(i2c_bus_, display_, {
             .light = [this](int percent) {
-                if (asleep_.exchange(false)) {
-                    display_->SetAsleep(false);  // LVGL task: the alarm wakes a Mini that was switched "off" on its charger
+                // LVGL task. The alarm switches on a Mini that was "off" on its charger, and lights a sleeping screen.
+                off_ = false;
+                {
+                    std::lock_guard<std::mutex> lock(sleep_mutex_);
+                    sleep_.Attention(NowMs());
                 }
-                dimmed_ = false;
+                if (display_->dark()) {
+                    ApplyScreen();
+                }
                 power_save_timer_->WakeUp();
                 if (GetBacklight()->brightness() != percent) {
                     GetBacklight()->SetBrightness(static_cast<uint8_t>(percent));
                 }
             },
             .done = [this]() {
-                GetBacklight()->RestoreBrightness();
-                last_busy_s_ = NowSeconds();
+                MarkBusy();
+                ApplyScreen();  // back to the usual brightness
             },
             .ring = []() {
                 Application::GetInstance().Schedule([]() {
@@ -922,7 +1167,16 @@ private:
             PropertyList({Property("id", kPropertyTypeString), Property("kind", kPropertyTypeString),
                           Property("title", kPropertyTypeString), Property("body", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
-                MarkBusy();
+                // A new card lights a sleeping screen. The server sends every waiting card again each time the line
+                // reopens, and one the Mini has had before leaves the screen as it is.
+                bool fresh;
+                {
+                    std::lock_guard<std::mutex> lock(sleep_mutex_);
+                    fresh = seen_cards_.Add(properties["id"].value<std::string>());
+                }
+                if (fresh) {
+                    WakeScreen();
+                }
                 display_->cards().Show({properties["id"].value<std::string>(), properties["kind"].value<std::string>(),
                                         properties["title"].value<std::string>(), properties["body"].value<std::string>()});
                 return true;
@@ -1049,6 +1303,22 @@ private:
                 alarm.days = properties["days"].value<int>();
                 alarm.light = properties["light"].value<int>();
                 alarm_.Set(alarm);
+                return true;
+            });
+        // The volume as a picture. The server says how many bars to light, because only it knows the loudest a
+        // grown-up allows. An older server never calls this, and the bars are then worked out from the volume number.
+        mcp_server.AddTool("self.volume.show",
+            "The volume as bars on the screen: count bars, with level of them lit. show puts them on the screen now; without it they are kept for the next press of the volume button.",
+            PropertyList({Property("level", kPropertyTypeInteger, 0, mini::kVolumeBars), Property("count", kPropertyTypeInteger, 1, mini::kVolumeBars),
+                          Property("show", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                int count = mini::ClampBarCount(properties["count"].value<int>());
+                volume_count_ = count;
+                volume_level_ = mini::ClampBarLevel(properties["level"].value<int>(), count);
+                server_bars_ = true;
+                if (properties["show"].value<bool>()) {
+                    ShowVolume(kVolumeShownMs);
+                }
                 return true;
             });
         mcp_server.AddTool("self.taco.set_spicy",

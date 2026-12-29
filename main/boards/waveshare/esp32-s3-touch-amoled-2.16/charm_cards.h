@@ -28,6 +28,8 @@ public:
     void Show(const Card& card);
     // Any thread. "*" takes every card away.
     void Clear(const std::string& id);
+    // LVGL task, or with the display lock held. True while a card is on the screen.
+    bool Showing() const { return !cards_.empty(); }
 
 private:
     static constexpr size_t kMaxCards = 25;

@@ -35,6 +35,8 @@ public:
     void Flash(const char* emotion, uint32_t ms);
     // Any thread. While set, his resting face is the sleepy one (bedtime, or lying on his face).
     void SetSleepy(bool on) { sleepy_ = on; }
+    // Any thread. While set he is not drawn at all: the screen is dark, and drawing him would only use the battery.
+    void SetPaused(bool on) { paused_ = on; }
     // LVGL task only. The Mini is tilted this many degrees to the right: he leans that way, and eases back.
     void Lean(int deg);
 
@@ -64,6 +66,7 @@ private:
     bool failed_ = false;
     std::atomic<bool> spicy_{false};
     std::atomic<bool> sleepy_{false};
+    std::atomic<bool> paused_{false};
     std::atomic<int> flash_mood_{-1};
     std::atomic<uint32_t> flash_until_{0};
     std::function<void()> on_tap_;
