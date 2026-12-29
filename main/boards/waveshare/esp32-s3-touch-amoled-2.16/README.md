@@ -38,3 +38,10 @@ Status: builds, and the logic passes its checks on a computer. Never run on the 
 - The screen shows the build's own name, such as `2.6.0+facaa21` (`mini::BuildName`): the version, a plus, and the first seven hex digits of the program's ELF SHA-256. At an update the name comes from `firmware.name` in the server's answer, when it is there. The plain `firmware.version` is still what is compared.
 - `self.get_device_status` also carries `build` and `storage`: flash size, partition sizes, the program's length in its slot, the picture image's length, the settings store's entries, and free memory.
 - `MOTION_SCREEN_SIGN` and `MOTION_UP_AXIS` in `mini_layout.h` say how the motion chip sits on this board. It is no longer learned from touches.
+
+## Mini Taco: games, battery, health, Find my Taco, and Wi-Fi sign-in pages
+
+Status: builds, and the logic passes its checks on a computer. Never run on the board. `../mini_common/README.md` has the full description.
+
+- Games on this board: Salsa Snake's field is 12 by 12 cells of 32 px, and Taco Stack's tiles are 32 px. Tilt steers. In Taco Stack a tap on the field or a BOOT click turns the piece. The volume button still changes the volume during a game. The X or a 2 second PWR hold leaves.
+- The battery mark sits under the right end of the status bar.

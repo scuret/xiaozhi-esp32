@@ -5,6 +5,7 @@
 #include <esp_log.h>
 
 #include "mini_layout.h"
+#include "mini_touch.h"
 
 #define TAG "CharmCards"
 
@@ -24,6 +25,7 @@ static lv_obj_t* MakeButton(lv_obj_t* parent, const char* text, uint32_t color, 
     if (label_out != nullptr) {
         *label_out = label;
     }
+    mini::Forgive(button);
     return button;
 }
 
@@ -75,6 +77,7 @@ void CharmCards::Begin(Display* display, AnswerFn on_answer) {
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(row, 20, 0);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    mini::ForgiveRow(row);
     no_ = MakeButton(row, "No", 0x555555, nullptr);
     yes_ = MakeButton(row, "Yes", 0x1E8E5A, &yes_label_);
     lv_obj_add_event_cb(no_, [](lv_event_t* e) { static_cast<CharmCards*>(lv_event_get_user_data(e))->Press(false); },

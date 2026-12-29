@@ -51,8 +51,25 @@ public:
     void OnDictateReady();
     void OnDictated(const std::string& text, const std::string& error);
 
+    // A question, a message, or a box to type in, shown on this screen for another part of the Mini: the helper
+    // for Wi-Fi sign-in pages (mini_portal). It uses this screen's keyboard and buttons, so it fits both boards.
+    struct Prompt {
+        enum Kind { kChoice, kText, kNote } kind = kNote;
+        std::string message;     // the words. For kText, the line over the box.
+        std::string small, big;  // kChoice: a small gray line, and a line in large type, under the message
+        std::string yes, no;     // kChoice: the two buttons, "yes" on top
+        size_t max = 96;         // kText: the most characters
+    };
+    enum Answer { kAnswerYes, kAnswerNo, kAnswerGone };  // Gone: the screen closed with no answer
+    using PromptDone = std::function<void(Answer answer, const std::string& text)>;
+    // Any task. done is called once, on the LVGL task. After an answer the screen shows "One moment..." until
+    // the next AskFor or EndAsking.
+    void AskFor(const Prompt& prompt, PromptDone done);
+    void EndAsking();
+    bool Asking() const { return asking_; }
+
 private:
-    enum View { kList, kKeys, kJoining, kAsk };
+    enum View { kList, kKeys, kJoining, kAsk, kPrompt, kPromptKeys };
     enum Ask { kAskNone, kAskForget, kAskOpen, kAskPhone };
     enum Page { kLower, kUpper, kNumbers, kSymbols };
     enum Dictate { kNoDictate, kDictateStarting, kDictateListening, kDictateWaiting };
@@ -75,6 +92,9 @@ private:
         int failed_reason = 0;
         bool dictate_ready = false, dictated = false;
         std::string dictated_text, dictated_error;
+        bool have_prompt = false, end_prompt = false;
+        Prompt prompt;
+        PromptDone prompt_done;
     };
 
     void Tick();
@@ -95,6 +115,8 @@ private:
     void OnMic();
     void EndDictate(const std::string& note);
     void Hint(const std::string& text);
+    void ShowPrompt();
+    void FinishPrompt(Answer answer);
     int64_t NowMs() const;
 
     Display* display_ = nullptr;
@@ -102,6 +124,10 @@ private:
     Inbox inbox_;
     volatile bool open_ = false;
     volatile Dictate dictate_ = kNoDictate;
+    volatile bool asking_ = false;  // a prompt has the screen
+    Prompt prompt_;
+    PromptDone prompt_done_;        // empty once it is answered
+    int64_t prompt_since_ms_ = 0;
     bool by_itself_ = false;
     View view_ = kList;
     Ask ask_ = kAskNone;
@@ -130,6 +156,15 @@ private:
     lv_obj_t* ask_no_ = nullptr;
     lv_obj_t* ask_yes_ = nullptr;
     lv_obj_t* ask_yes_label_ = nullptr;
+    lv_obj_t* join_label_ = nullptr;
+    lv_obj_t* prompt_view_ = nullptr;
+    lv_obj_t* prompt_text_ = nullptr;
+    lv_obj_t* prompt_small_ = nullptr;
+    lv_obj_t* prompt_big_ = nullptr;
+    lv_obj_t* prompt_yes_ = nullptr;
+    lv_obj_t* prompt_yes_label_ = nullptr;
+    lv_obj_t* prompt_no_ = nullptr;
+    lv_obj_t* prompt_no_label_ = nullptr;
     lv_timer_t* timer_ = nullptr;
 };
 

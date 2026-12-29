@@ -18,12 +18,20 @@
 #define MOTION_SCREEN_SIGN 1
 #define MOTION_UP_AXIS 3
 
+// A bring-up aid: 1 draws a dot where each touch lands and logs it (MiniDisplay::WatchTouch). Off on this board.
+#define MINI_TOUCH_DOT 0
+
 namespace mini_layout {
 
 // The third button, marked IO18, is the volume. BOOT is only for talking.
 constexpr bool kHasVolumeButton = true;
 
+// How far outside a button a touch still counts, in pixels (../mini_common/mini_touch.h). 0: only the button.
+constexpr int kTouchSlop = 0;
+
 // The Wi-Fi screen (mini_wifi.cc).
+// false: a key counts when the finger lands, as it always has here. true is for much smaller keys.
+constexpr bool kWifiKeysOnLift = false;
 constexpr int kWifiListPad = 30;      // left and right of the network list
 constexpr int kWifiKeysPad = 14;      // left and right of the keyboard view
 constexpr int kWifiKeysTop = 30;      // above the keyboard view's first line

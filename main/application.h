@@ -124,6 +124,8 @@ public:
     void StayConnected();
     // Mini Taco: the last few tries to open the line to the server all failed.
     bool LineFailing() const { return stay_backoff_ms_ >= 20000; }
+    // Mini Taco: the line to the server is open now. Main task only.
+    bool LineOpen() const { return protocol_ && protocol_->IsAudioChannelOpened(); }
     /** Mini Taco: close an idle line, so the device may dim and switch itself off on battery. */
     void RestWhenIdle();
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);

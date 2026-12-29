@@ -32,6 +32,13 @@ public:
     // Any thread. Kept across restarts.
     void SetEnabled(bool on);
     bool found() const { return found_; }
+    // True while the chip answers: found at the start, and not given up on since.
+    bool working() const { return found_ && errors_ < kMaxErrors; }
+    // Any thread. While a tilt game runs the chip is read even when shake and tilt play is switched off, and the
+    // taco does not get dizzy or lean. Lying face down is still noticed.
+    void SetGame(bool on) { game_ = on; }
+    // LVGL task. How far the Mini is tipped, for the tilt games (mini::MotionSense::Tilt). False when not known.
+    bool Tilt(float* right, float* down) const { return working() && sense_.Tilt(right, down); }
 
 private:
     static constexpr uint32_t kTickMs = 50;
@@ -47,6 +54,7 @@ private:
     bool face_down_ = false;
     int errors_ = 0;
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> game_{false};
 };
 
 #endif

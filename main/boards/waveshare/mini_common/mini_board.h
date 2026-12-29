@@ -32,6 +32,8 @@
 #include "mini_story.h"
 #include "mini_motion.h"
 #include "mini_alarm.h"
+#include "mini_game.h"
+#include "mini_portal.h"
 #include "mini_logic.h"
 #include "assets/lang_config.h"
 
@@ -181,6 +183,27 @@ public:
         // Mini Taco: approval cards and reminder cards cover the taco until they are answered.
         cards_.Begin(this, on_card_answer_);
         wifi_.Begin(this, wifi_hooks_);
+        // Mini Taco: a tilt game covers the taco, and he is not drawn while it does.
+        {
+            auto board_showing = game_hooks_.showing;
+            game_hooks_.showing = [this, board_showing](bool on) {
+                game_showing_ = on;
+                taco_.SetPaused(dark_ || on);
+                if (board_showing) board_showing(on);
+            };
+            game_.Begin(this, game_hooks_);
+        }
+        BuildPowerMark();
+        // Mini Taco: Find my Taco. A clear cover takes the touch that stops the chime, so it does nothing else.
+        chirp_cover_ = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(chirp_cover_);
+        lv_obj_set_size(chirp_cover_, LV_PCT(100), LV_PCT(100));
+        lv_obj_add_flag(chirp_cover_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(chirp_cover_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(chirp_cover_, [](lv_event_t* e) {
+            auto self = static_cast<MiniDisplay*>(lv_event_get_user_data(e));
+            if (self->on_chirp_touch_) self->on_chirp_touch_();
+        }, LV_EVENT_PRESSED, this);
         // Mini Taco: bedtime. A faint amber wash over everything, like a night light. Touches pass through it.
         warm_ = lv_obj_create(lv_layer_top());
         lv_obj_remove_style_all(warm_);
@@ -219,7 +242,7 @@ public:
     // Any thread. Bedtime: the amber wash, and a sleepy resting face.
     void SetBedtime(bool on) {
         bedtime_ = on;
-        taco_.SetSleepy(on || face_down_);
+        UpdateSleepy();
         DisplayLockGuard lock(this);
         if (warm_ == nullptr) {
             return;
@@ -250,7 +273,7 @@ public:
             return;
         }
         dark_ = dark;
-        taco_.SetPaused(dark);
+        taco_.SetPaused(dark || game_showing_);
         if (dark) {
             HideVolume();
             lv_obj_remove_flag(cover_, LV_OBJ_FLAG_HIDDEN);
@@ -305,11 +328,101 @@ public:
     bool dim() const { return dim_; }
     // Set before the screen first dims. Called on the LVGL task when a finger lands on the dim screen.
     void OnDimTouch(std::function<void()> fn) { on_dim_touch_ = std::move(fn); }
+#if MINI_TOUCH_DOT
+    // A bring-up aid, switched on in the board's mini_layout.h. A small bright dot shows where LVGL placed each
+    // touch, for about 400 ms after the finger lands and again after it lifts, over every screen. The log says
+    // what the touch chip reported, where LVGL put it, and what it landed on. The dot takes no touches, counts as
+    // no activity, and is not drawn on a dark screen. Only the touch is watched: nothing about it is changed.
+    void WatchTouch(lv_indev_t* indev) {
+        if (indev == nullptr || touch_dot_ != nullptr) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        // Made before the dark and dim covers, which are made when first needed, so it sits under both.
+        touch_dot_ = lv_obj_create(lv_layer_sys());
+        lv_obj_remove_style_all(touch_dot_);
+        lv_obj_set_size(touch_dot_, kTouchDotSize, kTouchDotSize);
+        lv_obj_set_style_radius(touch_dot_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(touch_dot_, lv_color_hex(0x00FFFF), 0);
+        lv_obj_set_style_bg_opa(touch_dot_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(touch_dot_, lv_color_hex(0xFF00FF), 0);
+        lv_obj_set_style_border_width(touch_dot_, 2, 0);
+        lv_obj_set_style_border_opa(touch_dot_, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(touch_dot_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(touch_dot_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(touch_dot_, LV_OBJ_FLAG_HIDDEN);
+        touch_dot_timer_ = lv_timer_create([](lv_timer_t* t) {
+            auto self = static_cast<MiniDisplay*>(lv_timer_get_user_data(t));
+            lv_obj_add_flag(self->touch_dot_, LV_OBJ_FLAG_HIDDEN);
+            lv_timer_pause(t);
+        }, kTouchDotMs, this);
+        lv_timer_pause(touch_dot_timer_);
+        // The driver's own reader still does the reading. This only notes what it reported.
+        touch_read_ = lv_indev_get_read_cb(indev);
+        lv_indev_set_user_data(indev, this);
+        lv_indev_set_read_cb(indev, [](lv_indev_t* in, lv_indev_data_t* data) {
+            auto self = static_cast<MiniDisplay*>(lv_indev_get_user_data(in));
+            self->touch_read_(in, data);
+            if (data->state == LV_INDEV_STATE_PRESSED) {
+                self->touch_chip_ = data->point;
+            }
+        });
+        lv_indev_add_event_cb(indev, [](lv_event_t* e) {
+            static_cast<MiniDisplay*>(lv_event_get_user_data(e))->OnTouchSeen(e, true);
+        }, LV_EVENT_PRESSED, this);
+        lv_indev_add_event_cb(indev, [](lv_event_t* e) {
+            static_cast<MiniDisplay*>(lv_event_get_user_data(e))->OnTouchSeen(e, false);
+        }, LV_EVENT_RELEASED, this);
+        ESP_LOGI(MINI_BOARD_TAG, "touch dot on (MINI_TOUCH_DOT): a dot shows where each touch lands");
+    }
+#endif
     // LVGL task. Lying on its screen: a sleepy resting face.
     void SetFaceDown(bool down) {
         face_down_ = down;
-        taco_.SetSleepy(down || bedtime_);
+        UpdateSleepy();
     }
+    // Any thread. The battery: under 15 percent and not charging, the resting face is the sleepy one and a small
+    // red battery shows under the status bar. While charging, a small green battery with a bolt shows there.
+    void SetPower(bool low, bool charging) {
+        low_battery_ = low;
+        UpdateSleepy();
+        const int mark = low ? 1 : charging ? 2 : 0;
+        if (mark == power_mark_state_) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        power_mark_state_ = mark;
+        if (power_mark_ == nullptr) {
+            return;
+        }
+        if (mark == 0) {
+            lv_obj_add_flag(power_mark_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(power_mark_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_invalidate(power_mark_);
+        }
+    }
+    // Any thread. Find my Taco: while on, a touch anywhere only stops the chime.
+    void SetChirp(bool on) {
+        DisplayLockGuard lock(this);
+        if (chirp_cover_ == nullptr) {
+            return;
+        }
+        if (on) {
+            lv_obj_remove_flag(chirp_cover_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(chirp_cover_);
+        } else if (!lv_obj_has_flag(chirp_cover_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(chirp_cover_, LV_OBJ_FLAG_HIDDEN);
+            for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
+                lv_indev_wait_release(indev);
+            }
+        }
+    }
+    // Set before SetupUI runs. Called on the LVGL task when a finger lands during Find my Taco.
+    void OnChirpTouch(std::function<void()> fn) { on_chirp_touch_ = std::move(fn); }
+    MiniGame& game() { return game_; }
+    // Set before SetupUI runs.
+    void SetGameHooks(MiniGame::Hooks hooks) { game_hooks_ = std::move(hooks); }
     MiniStory& story() { return story_; }
     // Set before SetupUI runs.
     void SetStoryHooks(MiniStory::ChoiceFn on_choice, std::function<void()> on_tap) {
@@ -393,6 +506,66 @@ private:
                                         2000, this);
         lv_timer_pause(volume_timer_);
     }
+    void UpdateSleepy() { taco_.SetSleepy(bedtime_ || face_down_ || low_battery_); }
+
+    // The battery mark, drawn from shapes: an outline with a nub, a red sliver when low, and green with a white
+    // bolt when charging. It sits under the right end of the status bar.
+    void BuildPowerMark() {
+        power_mark_ = lv_obj_create(lv_screen_active());
+        lv_obj_remove_style_all(power_mark_);
+        lv_obj_set_size(power_mark_, 44, 22);
+        lv_obj_update_layout(status_bar_);
+        lv_obj_align(power_mark_, LV_ALIGN_TOP_RIGHT, -DISPLAY_CORNER_INSET, lv_obj_get_height(status_bar_) + 6);
+        lv_obj_remove_flag(power_mark_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(power_mark_, [](lv_event_t* e) {
+            static_cast<MiniDisplay*>(lv_event_get_user_data(e))->DrawPowerMark(e);
+        }, LV_EVENT_DRAW_MAIN, this);
+        if (power_mark_state_ == 0) {
+            lv_obj_add_flag(power_mark_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    void DrawPowerMark(lv_event_t* e) {
+        lv_layer_t* layer = lv_event_get_layer(e);
+        lv_area_t a;
+        lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+        const bool low = power_mark_state_ == 1;
+        const lv_color_t color = low ? lv_color_hex(0xFF4030) : lv_color_hex(0x58D068);
+        lv_draw_rect_dsc_t dsc;
+        lv_draw_rect_dsc_init(&dsc);
+        dsc.radius = 5;
+        dsc.bg_opa = LV_OPA_TRANSP;
+        dsc.border_color = lv_color_white();
+        dsc.border_width = 2;
+        dsc.border_opa = LV_OPA_COVER;
+        lv_area_t body = {a.x1, a.y1, a.x2 - 5, a.y2};
+        lv_draw_rect(layer, &dsc, &body);
+        lv_draw_rect_dsc_init(&dsc);
+        dsc.bg_color = lv_color_white();
+        dsc.bg_opa = LV_OPA_COVER;
+        dsc.radius = 2;
+        lv_area_t nub = {a.x2 - 4, a.y1 + 6, a.x2, a.y2 - 6};
+        lv_draw_rect(layer, &dsc, &nub);
+        dsc.bg_color = color;
+        lv_area_t fill = {a.x1 + 4, a.y1 + 4, low ? a.x1 + 10 : a.x2 - 9, a.y2 - 4};
+        lv_draw_rect(layer, &dsc, &fill);
+        if (!low) {
+            // The bolt: two small triangles that meet in the middle.
+            const int32_t mx = (a.x1 + a.x2 - 5) / 2, my = (a.y1 + a.y2) / 2;
+            lv_draw_triangle_dsc_t bolt;
+            lv_draw_triangle_dsc_init(&bolt);
+            bolt.color = lv_color_white();
+            bolt.opa = LV_OPA_COVER;
+            bolt.p[0].x = mx + 3; bolt.p[0].y = a.y1 + 3;
+            bolt.p[1].x = mx - 6; bolt.p[1].y = my + 1;
+            bolt.p[2].x = mx + 1; bolt.p[2].y = my + 1;
+            lv_draw_triangle(layer, &bolt);
+            bolt.p[0].x = mx - 3; bolt.p[0].y = a.y2 - 3;
+            bolt.p[1].x = mx + 6; bolt.p[1].y = my - 1;
+            bolt.p[2].x = mx - 1; bolt.p[2].y = my - 1;
+            lv_draw_triangle(layer, &bolt);
+        }
+    }
+
     // Display lock held.
     void HideVolume() {
         if (volume_box_ != nullptr) {
@@ -439,6 +612,14 @@ private:
     lv_obj_t* warm_ = nullptr;
     std::atomic<bool> bedtime_{false};
     std::atomic<bool> face_down_{false};
+    std::atomic<bool> low_battery_{false};
+    std::atomic<int> power_mark_state_{0};  // 0 none, 1 low, 2 charging
+    lv_obj_t* power_mark_ = nullptr;
+    lv_obj_t* chirp_cover_ = nullptr;
+    std::function<void()> on_chirp_touch_;
+    MiniGame game_;
+    MiniGame::Hooks game_hooks_;
+    bool game_showing_ = false;  // display lock
     lv_obj_t* cover_ = nullptr;
     bool dark_ = false;  // display lock
     lv_obj_t* dim_cover_ = nullptr;
@@ -447,6 +628,47 @@ private:
     lv_obj_t* volume_box_ = nullptr;
     lv_obj_t* volume_bar_[mini::kVolumeBars] = {};
     lv_timer_t* volume_timer_ = nullptr;
+#if MINI_TOUCH_DOT
+    static constexpr int kTouchDotSize = 14;
+    static constexpr uint32_t kTouchDotMs = 400, kTouchLogEveryMs = 250;
+    lv_obj_t* touch_dot_ = nullptr;
+    lv_timer_t* touch_dot_timer_ = nullptr;
+    lv_indev_read_cb_t touch_read_ = nullptr;
+    lv_point_t touch_chip_ = {0, 0};   // what the touch chip's driver last reported
+    lv_point_t touch_down_ = {0, 0};   // where LVGL put the finger when it landed
+    uint32_t touch_logged_ms_ = 0;
+
+    // LVGL task. A finger landed (down) or lifted. The dot goes where it landed, both times.
+    void OnTouchSeen(lv_event_t* e, bool down) {
+        if (dark_) {
+            return;  // a dark screen stays dark
+        }
+        if (down) {
+            lv_indev_get_point(lv_indev_active(), &touch_down_);
+            const uint32_t now = lv_tick_get();
+            if (now - touch_logged_ms_ >= kTouchLogEveryMs) {
+                touch_logged_ms_ = now;
+                auto on = static_cast<lv_obj_t*>(lv_event_get_param(e));
+                if (on != nullptr) {
+                    lv_area_t a;
+                    lv_obj_get_coords(on, &a);
+                    // "from its middle": right and down are positive.
+                    ESP_LOGI(MINI_BOARD_TAG, "touch: chip %d,%d  screen %d,%d  on a %dx%d thing at %d,%d (%+d,%+d from its middle)",
+                             (int)touch_chip_.x, (int)touch_chip_.y, (int)touch_down_.x, (int)touch_down_.y,
+                             (int)lv_area_get_width(&a), (int)lv_area_get_height(&a), (int)a.x1, (int)a.y1,
+                             (int)(touch_down_.x - (a.x1 + a.x2) / 2), (int)(touch_down_.y - (a.y1 + a.y2) / 2));
+                } else {
+                    ESP_LOGI(MINI_BOARD_TAG, "touch: chip %d,%d  screen %d,%d  on nothing", (int)touch_chip_.x,
+                             (int)touch_chip_.y, (int)touch_down_.x, (int)touch_down_.y);
+                }
+            }
+        }
+        lv_obj_set_pos(touch_dot_, touch_down_.x - kTouchDotSize / 2, touch_down_.y - kTouchDotSize / 2);
+        lv_obj_remove_flag(touch_dot_, LV_OBJ_FLAG_HIDDEN);
+        lv_timer_reset(touch_dot_timer_);
+        lv_timer_resume(touch_dot_timer_);
+    }
+#endif
 };
 
 class MiniBacklight : public Backlight {
@@ -467,6 +689,11 @@ protected:
         esp_lcd_panel_io_tx_param(panel_io_, lcd_cmd, &data, sizeof(data));
     }
 };
+
+// mini::ResetReasonName works from numbers so a computer can test it. These are the numbers it assumes.
+static_assert(ESP_RST_POWERON == 1 && ESP_RST_SW == 3 && ESP_RST_PANIC == 4 && ESP_RST_INT_WDT == 5 &&
+              ESP_RST_TASK_WDT == 6 && ESP_RST_WDT == 7 && ESP_RST_DEEPSLEEP == 8 && ESP_RST_BROWNOUT == 9,
+              "esp_reset_reason_t changed: update mini::ResetReasonName");
 
 class MiniTacoBoard : public WifiBoard {
 protected:
@@ -537,6 +764,26 @@ protected:
     // What ApplyScreen last set a dim screen to, so ScreenTick can put it back if the server changes the brightness.
     std::atomic<int> dim_level_{mini::kScreenDimBrightness};
     static constexpr uint32_t kDizzyMs = 2500;
+    // Mini Taco: the battery as the power chip last gave it (PowerTick), for the status report and the marks.
+    static constexpr uint32_t kPowerTickMs = 5000;
+    std::mutex power_mutex_;
+    mini::PowerNow power_;  // guarded by power_mutex_
+    // Mini Taco: one finished game the server has not been told about yet. Kept in the settings store too, so it
+    // is still sent after a restart.
+    std::mutex game_mutex_;
+    bool game_pending_ = false;      // guarded by game_mutex_
+    mini::GameResult game_result_;   // guarded by game_mutex_
+    // Mini Taco: Find my Taco.
+    std::atomic<bool> chirping_{false};
+    std::atomic<int64_t> chirp_until_ms_{0};
+    std::atomic<int64_t> chirp_next_ms_{0};
+    // Mini Taco: how many times this Mini has started, counted in the settings store.
+    int boots_ = 0;
+    // Mini Taco: Wi-Fi sign-in pages. portal_moves_ counts the times this start that the Mini left a network whose
+    // page it could not pass for another saved one, so two such networks cannot bounce it for ever.
+    MiniPortal portal_;
+    std::atomic<int> portal_moves_{0};
+    static constexpr int kMaxPortalMoves = 3;
 
     static int64_t NowMs() { return esp_timer_get_time() / 1000; }
 
@@ -589,6 +836,8 @@ protected:
             GetBacklight()->SetBrightness(0);
         } else if (alarm_.showing()) {
             // the wake-up light sets the brightness itself
+        } else if (chirping_) {
+            GetBacklight()->SetBrightness(100);  // Find my Taco: as bright as the screen goes
         } else if (face_down_) {
             GetBacklight()->SetBrightness(kFaceDownBrightness);
         } else if (dim) {
@@ -617,6 +866,9 @@ protected:
     // and the caller must do nothing else with that press. From a dim screen the press brings full brightness back
     // and this returns false, so the button does its usual job too: the taco was showing, and a press is meant.
     bool WakeByButton() {
+        if (StopChirp()) {
+            return true;  // Find my Taco was sounding: the press only stops it
+        }
         if (off_) {
             SwitchOn();
             return true;
@@ -661,6 +913,13 @@ protected:
         }
         DeviceState state = Application::GetInstance().GetDeviceState();
         bool wifi_open = display_->wifi().IsOpen();
+        ChirpTick();
+        // A game gives way to the alarm and to a card that needs an answer. Bedtime, face down, and "off" stop it
+        // where they happen.
+        auto& game = display_->game();
+        if (game.showing() && (alarm_.showing() || display_->cards().Showing() || display_->dark())) {
+            game.Stop(mini::GameWhy::kInterrupted);
+        }
         // Away from home the network list can wait for hours, so waiting for Wi-Fi holds the screen only as long as
         // a card does.
         bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
@@ -668,7 +927,9 @@ protected:
         // Never dim or go dark under the alarm, or in any state but idle: listening, speaking, connecting, starting,
         // showing a pairing code, or updating. The seconds between a question and its answer are idle, and far under
         // a minute.
-        in.busy = alarm_.showing() || (state != kDeviceStateIdle && !waiting_for_wifi);
+        // A game counts as use for as long as it has the screen, paused or not: it ends itself after three paused
+        // minutes, and the screen dims a minute after that.
+        in.busy = alarm_.showing() || game.showing() || chirping_ || (state != kDeviceStateIdle && !waiting_for_wifi);
         // A card or the Wi-Fi screen stays at full brightness for five minutes, then dims like anything else.
         in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi;
         if (lv_display_get_inactive_time(nullptr) < kScreenTickMs + 100) {
@@ -694,7 +955,7 @@ protected:
             }
         } else if (alarm_.showing()) {
             // the wake-up light sets the brightness itself
-        } else if (level == 0) {
+        } else if (level == 0 || (chirping_ && level != 100)) {
             ApplyScreen();
         } else if (display_->dim() && !face_down_ && level != dim_level_) {
             ApplyScreen();  // works the dim brightness out again from the brightness now saved
@@ -705,6 +966,7 @@ protected:
     void LineTick() {
         auto& app = Application::GetInstance();
         DeviceState state = app.GetDeviceState();
+        FlushGameResult(false);
         if (alarm_.showing() || off_) {
             // The Mini must not doze off under the wake-up light, and on the charger the stock timer must not try to
             // cut the power.
@@ -722,6 +984,10 @@ protected:
         // a network that wants a sign-in on a web page, which the Mini cannot do. Say so once, and take it back
         // when the line opens.
         bool stuck = WifiManager::GetInstance().IsConnected() && app.LineFailing();
+        if (stuck && !no_internet_shown_ && !portal_.running()) {
+            // The network may have closed again behind a sign-in page (they time out). Look, and deal with it.
+            portal_.Check(WifiManager::GetInstance().GetSsid(), nullptr);
+        }
         if (stuck != no_internet_shown_) {
             no_internet_shown_ = stuck;
             display_->SetChatMessage("system", stuck ? "This Wi-Fi is not letting me online. It may need a web sign-in. Tap the Wi-Fi icon to pick another." : "");
@@ -753,6 +1019,8 @@ protected:
                             kScreenTickMs, this);
             lv_timer_create([](lv_timer_t* t) { static_cast<MiniTacoBoard*>(lv_timer_get_user_data(t))->KeyTick(); },
                             150, this);
+            lv_timer_create([](lv_timer_t* t) { static_cast<MiniTacoBoard*>(lv_timer_get_user_data(t))->PowerTick(); },
+                            kPowerTickMs, this);
             // Mini Taco: while a Wi-Fi password is being spoken, the server is told so three times a second, on
             // the same line the sound travels on. The server treats sound as a password only while these arrive,
             // and the Mini asks the person to speak only once the server has answered. So a spoken password can
@@ -835,6 +1103,187 @@ protected:
             key_ok_ = false;
             ESP_LOGW(TAG, "the power chip's key reports are not available");
         }
+        // The battery gauge. Three switches must be on for the chip to report a battery: the battery voltage
+        // reading (0x30 bit 0), the gauge (0x18 bit 3), and battery detection (0x68 bit 0). The chip powers on with
+        // the last two on, and Waveshare's code for the 1.8 V2 switches on the first. Each is set only if it is
+        // off, and nothing else in those registers is touched. The line below shows what a real board holds.
+        uint8_t adc = 0, gauge = 0, detect = 0;
+        if (key_i2c_.Read(0x30, &adc, 1) && key_i2c_.Read(0x18, &gauge, 1) && key_i2c_.Read(0x68, &detect, 1)) {
+            if ((adc & 0x01) == 0) key_i2c_.Write(0x30, static_cast<uint8_t>(adc | 0x01));
+            if ((gauge & 0x08) == 0) key_i2c_.Write(0x18, static_cast<uint8_t>(gauge | 0x08));
+            if ((detect & 0x01) == 0) key_i2c_.Write(0x68, static_cast<uint8_t>(detect | 0x01));
+            vTaskDelay(pdMS_TO_TICKS(20));
+            mini::PowerNow now = ReadPower();
+            ESP_LOGI(TAG, "power chip at start: voltage reading 0x%02x, gauge 0x%02x, detection 0x%02x. Battery %s, %d percent, %d mV, %s, USB %s",
+                     adc, gauge, detect, now.present ? "attached" : "NOT attached", now.percent, now.millivolts,
+                     now.charging ? "charging" : "not charging", now.usb ? "in" : "out");
+            std::lock_guard<std::mutex> lock(power_mutex_);
+            power_ = now;
+        } else {
+            ESP_LOGW(TAG, "the power chip's battery gauge could not be read");
+        }
+    }
+
+    // Any task. The battery, read from the power chip now. A failed read is "no battery", never a made-up number.
+    mini::PowerNow ReadPower() {
+        uint8_t status[2] = {0, 0}, percent = 0, vbat[2] = {0, 0};
+        bool ok = key_i2c_.Read(0x00, status, 2) && key_i2c_.Read(0xA4, &percent, 1) && key_i2c_.Read(0x34, vbat, 2);
+        return mini::DecodePower(ok, status[0], status[1], percent, vbat[0], vbat[1]);
+    }
+    mini::PowerNow Power() {
+        std::lock_guard<std::mutex> lock(power_mutex_);
+        return power_;
+    }
+    // Every few seconds on the LVGL task: the battery, and the marks and sleepy face that follow from it.
+    void PowerTick() {
+        mini::PowerNow now = ReadPower(), was;
+        {
+            std::lock_guard<std::mutex> lock(power_mutex_);
+            was = power_;
+            power_ = now;
+        }
+        if (now.present != was.present || now.charging != was.charging || now.usb != was.usb ||
+            mini::LowBattery(now) != mini::LowBattery(was)) {
+            ESP_LOGI(TAG, "power: battery %s, %d percent, %d mV, %s, USB %s%s", now.present ? "attached" : "not attached",
+                     now.percent, now.millivolts, now.charging ? "charging" : "not charging", now.usb ? "in" : "out",
+                     mini::LowBattery(now) ? ", LOW" : "");
+        }
+        display_->SetPower(mini::LowBattery(now), mini::ChargingMark(now));
+    }
+
+    // Any task. The network the Mini is on has a sign-in page it did not pass. show_list: the child asked for
+    // another network. Otherwise the Mini looks by itself for another saved network in range and joins the
+    // strongest, which is what it does when a saved network does not answer at all.
+    void LeavePortalNetwork(const std::string& ssid, bool show_list) {
+        if (show_list) {
+            display_->wifi().Open("Pick another network", false);
+            return;
+        }
+        if (portal_moves_++ >= kMaxPortalMoves) {
+            return;
+        }
+        WifiManager::GetInstance().ScanNetworks([this, ssid](const std::vector<WifiScanEntry>& found) {
+            Application::GetInstance().Schedule([this, ssid, found]() {
+                auto& wifi = WifiManager::GetInstance();
+                if (!wifi.IsConnected() || wifi.GetSsid() != ssid) {
+                    return;  // it has moved on already
+                }
+                const auto saved = SsidManager::GetInstance().GetSsidList();
+                const SsidItem* best = nullptr;
+                int best_rssi = -128;
+                uint8_t channel = 0;
+                for (const auto& entry : found) {
+                    for (const auto& item : saved) {
+                        if (item.ssid == entry.ssid && item.ssid != ssid && entry.rssi > best_rssi) {
+                            best = &item;
+                            best_rssi = entry.rssi;
+                            channel = entry.channel;
+                        }
+                    }
+                }
+                if (best == nullptr) {
+                    ESP_LOGI(TAG, "portal: no other saved network is in range");
+                    return;
+                }
+                ESP_LOGI(TAG, "portal: leaving \"%s\" for the saved network \"%s\"", ssid.c_str(), best->ssid.c_str());
+                wifi.ConnectTo(best->ssid, best->password, channel);
+            });
+        });
+    }
+
+    // ---- Find my Taco ----
+    // Main task. Lights the screen, puts on a happy face, and chimes until the time is up, a touch, or a button.
+    void StartChirp(int seconds) {
+        const int64_t now = NowMs();
+        chirp_until_ms_ = now + mini::ClampChirpSeconds(seconds) * 1000;
+        chirp_next_ms_ = now;
+        chirping_ = true;
+        WakeScreen();  // also sets the brightness, through ApplyScreen
+        display_->SetChirp(true);
+        display_->taco().Flash("happy", static_cast<uint32_t>(mini::ClampChirpSeconds(seconds)) * 1000);
+        ESP_LOGI(TAG, "find: chiming for %d s", mini::ClampChirpSeconds(seconds));
+    }
+    // Any task. True when it was sounding.
+    bool StopChirp() {
+        if (!chirping_.exchange(false)) {
+            return false;
+        }
+        ESP_LOGI(TAG, "find: stopped");
+        display_->SetChirp(false);
+        display_->taco().Flash("happy", 0);
+        MarkBusy();
+        ApplyScreen();
+        return true;
+    }
+    // LVGL task, from ScreenTick. One chime every mini::kChirpEveryMs, at the volume the server last set.
+    void ChirpTick() {
+        if (!chirping_) {
+            return;
+        }
+        const int64_t now = NowMs();
+        if (now >= chirp_until_ms_ || off_) {
+            StopChirp();
+            return;
+        }
+        if (now >= chirp_next_ms_) {
+            chirp_next_ms_ = now + mini::kChirpEveryMs;
+            Application::GetInstance().Schedule([]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.PlaySound(Lang::Sounds::OGG_SUCCESS);
+                }
+            });
+        }
+    }
+
+    // ---- Games ----
+    // Display lock held, either task. A game ended: keep the result until the server has it.
+    void OnGameEnded(const mini::GameResult& result) {
+        {
+            std::lock_guard<std::mutex> lock(game_mutex_);
+            game_result_ = result;
+            game_pending_ = true;
+        }
+        Settings("charm", true).SetString("game_res", mini::PackGameResult(result));
+        MarkBusy();
+        FlushGameResult(true);
+    }
+    // Any task. Sends the kept result if the line is open. open_line: if it is closed, ask for it to be opened, and
+    // the next LineTick sends the result. The check and the send run together on the main task, where the line
+    // is opened and closed, so the result is sent once and never into a closed line.
+    void FlushGameResult(bool open_line) {
+        {
+            std::lock_guard<std::mutex> lock(game_mutex_);
+            if (!game_pending_) {
+                return;
+            }
+        }
+        Application::GetInstance().Schedule([this, open_line]() {
+            auto& app = Application::GetInstance();
+            if (!app.LineOpen()) {
+                if (open_line) {
+                    app.StayConnected();
+                }
+                return;
+            }
+            mini::GameResult result;
+            {
+                std::lock_guard<std::mutex> lock(game_mutex_);
+                if (!game_pending_) {
+                    return;
+                }
+                game_pending_ = false;
+                result = game_result_;
+            }
+            Settings("charm", true).EraseKey("game_res");
+            cJSON* params = cJSON_CreateObject();
+            cJSON_AddStringToObject(params, "game", mini::GameName(result.game));
+            cJSON_AddStringToObject(params, "state", "ended");
+            cJSON_AddNumberToObject(params, "score", result.score);
+            cJSON_AddNumberToObject(params, "seconds", result.seconds);
+            cJSON_AddStringToObject(params, "why", mini::GameWhyName(result.why));
+            SendNote("notifications/game", params);
+        });
     }
 
     void InitializeSpi() {
@@ -887,6 +1336,13 @@ protected:
             // A press that lights a dark screen does only that, and so does letting go of it.
             boot_swallowed_ = WakeByButton();
             if (boot_swallowed_) {
+                return;
+            }
+            // While a game has the screen BOOT never talks and never steps the volume. It turns the piece in
+            // Taco Stack, the moment it goes down.
+            if (display_->game().showing()) {
+                boot_swallowed_ = true;
+                display_->game().TurnKey();
                 return;
             }
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -981,6 +1437,10 @@ protected:
         if (WakeByButton()) {
             return;  // the screen was dark: this hold lit it, and the next one says goodbye
         }
+        if (display_->game().showing()) {
+            display_->game().Stop(mini::GameWhy::kQuit);  // a hold during a game leaves the game, and only that
+            return;
+        }
         Application::GetInstance().Schedule([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateSpeaking) {
@@ -1002,6 +1462,8 @@ protected:
     void SwitchOff() {
         ESP_LOGI(TAG, "off until a side button");
         off_ = true;
+        StopChirp();
+        display_->game().Stop(mini::GameWhy::kInterrupted);
         Application::GetInstance().RestWhenIdle();
         ApplyScreen();
     }
@@ -1054,8 +1516,8 @@ protected:
     // sends the question now, and a tap while he talks stops him.
     void OnTacoTap() {
         auto& app = Application::GetInstance();
-        if (!ScreenLit()) {
-            return;  // the dark and dim screens' covers take every touch first, so this is only a second lock on the door
+        if (!ScreenLit() || display_->game().showing()) {
+            return;  // the dark and dim screens' covers and the game take every touch first: a second lock on the door
         }
         MarkBusy();
         switch (app.GetDeviceState()) {
@@ -1096,6 +1558,9 @@ protected:
                 // dark either way, and a dim one goes back to dim.
                 face_down_ = down;
                 display_->SetFaceDown(down);
+                if (down) {
+                    display_->game().Stop(mini::GameWhy::kInterrupted);
+                }
                 if (!alarm_.showing()) {
                     ApplyScreen();
                 }
@@ -1200,6 +1665,33 @@ protected:
                 }
             },
         });
+        portal_.Begin(&display_->wifi(), {
+            .busy = [this]() { MarkBusy(); },
+            .other_wifi = [this](const std::string& ssid, bool show_list) { LeavePortalNetwork(ssid, show_list); },
+        });
+        display_->OnChirpTouch([this]() { StopChirp(); });
+        display_->SetGameHooks({
+            .tilt = [this](float* right, float* down) { return motion_.Tilt(right, down); },
+            .showing = [this](bool on) { motion_.SetGame(on); },
+            .busy = [this]() { MarkBusy(); },
+            .started = [this](mini::GameKind game) {
+                cJSON* params = cJSON_CreateObject();
+                cJSON_AddStringToObject(params, "game", mini::GameName(game));
+                cJSON_AddStringToObject(params, "state", "started");
+                cJSON_AddNumberToObject(params, "score", 0);
+                cJSON_AddNumberToObject(params, "seconds", 0);
+                SendNote("notifications/game", params);
+            },
+            .ended = [this](const mini::GameResult& result) { OnGameEnded(result); },
+            .chime = [](bool best) {
+                Application::GetInstance().Schedule([best]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.PlaySound(best ? Lang::Sounds::OGG_SUCCESS : Lang::Sounds::OGG_POPUP);
+                    }
+                });
+            },
+        });
         backlight_ = new MiniBacklight(panel_io);
         backlight_->RestoreBrightness();
     }
@@ -1210,8 +1702,13 @@ protected:
             .disp = lv_display_get_default(),
             .handle = tp,
         };
-        lvgl_port_add_touch(&touch_cfg);
+        lv_indev_t* indev = lvgl_port_add_touch(&touch_cfg);
         ESP_LOGI(TAG, "Touch panel initialized successfully");
+#if MINI_TOUCH_DOT
+        display_->WatchTouch(indev);
+#else
+        (void)indev;
+#endif
     }
 
     // 初始化工具
@@ -1236,6 +1733,7 @@ protected:
                 if (fresh) {
                     WakeScreen();
                 }
+                display_->game().Stop(mini::GameWhy::kInterrupted);  // a card that needs an answer comes first
                 display_->cards().Show({properties["id"].value<std::string>(), properties["kind"].value<std::string>(),
                                         properties["title"].value<std::string>(), properties["body"].value<std::string>()});
                 return true;
@@ -1300,6 +1798,7 @@ protected:
             "Forget a saved Wi-Fi network by its name.",
             PropertyList({Property("ssid", kPropertyTypeString)}),
             [this](const PropertyList& properties) -> ToolResult {
+                MiniPortal::Forget(properties["ssid"].value<std::string>());  // and the tap on its sign-in page
                 if (!SsidManager::GetInstance().RemoveSsid(properties["ssid"].value<std::string>())) {
                     return std::unexpected(std::string("That network is not saved."));
                 }
@@ -1341,6 +1840,9 @@ protected:
             "Switch the bedtime look on or off: a warm, dim screen and a sleepy taco.",
             PropertyList({Property("on", kPropertyTypeBoolean)}),
             [this](const PropertyList& properties) {
+                if (properties["on"].value<bool>()) {
+                    display_->game().Stop(mini::GameWhy::kInterrupted);
+                }
                 display_->SetBedtime(properties["on"].value<bool>());
                 return true;
             });
@@ -1380,6 +1882,54 @@ protected:
                 }
                 return true;
             });
+        // Mini Taco: the tilt games. The server decides whether a game may start and for how long. The Mini tells it
+        // when one starts and ends with notifications/game.
+        mcp_server.AddTool("self.game.start",
+            "Start a tilt game on the screen now. game is \"snake\" or \"blocks\". best is the best score so far, to show.",
+            PropertyList({Property("game", kPropertyTypeString),
+                          Property("max_seconds", kPropertyTypeInteger, mini::kGameMinSeconds, mini::kGameMaxSeconds),
+                          Property("best", kPropertyTypeInteger)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                mini::GameKind kind = mini::GameFromName(properties["game"].value<std::string>());
+                DeviceState state = Application::GetInstance().GetDeviceState();
+                mini::GameBlock block;
+                block.bad_game = kind == mini::GameKind::kNone;
+                block.off = off_;
+                block.not_ready = state != kDeviceStateIdle && state != kDeviceStateSpeaking &&
+                                  state != kDeviceStateListening && state != kDeviceStateConnecting;
+                block.no_motion = !motion_.working();
+                {
+                    DisplayLockGuard lock(display_);
+                    block.alarm = alarm_.showing();
+                    block.wifi_open = display_->wifi().IsOpen();
+                    block.card = display_->cards().Showing();
+                }
+                if (const char* why = mini::WhyNoGame(block)) {
+                    return std::unexpected(std::string(why));
+                }
+                StopChirp();
+                WakeScreen();
+                display_->game().Start(kind, properties["max_seconds"].value<int>(), properties["best"].value<int>());
+                return true;
+            });
+        mcp_server.AddTool("self.game.stop",
+            "End a running game quietly, with no end screen. True even when none runs.",
+            PropertyList(), [this](const PropertyList& properties) {
+                display_->game().Stop(mini::GameWhy::kStopped);
+                return true;
+            });
+        // Mini Taco: Find my Taco. The chime plays at the volume the server last set, which is never above the
+        // loudest a grown-up allows: the server sets it first.
+        mcp_server.AddTool("self.find.chirp",
+            "Find my Taco: light the screen fully, show a happy face, and chime until seconds pass, a touch, or a button.",
+            PropertyList({Property("seconds", kPropertyTypeInteger, mini::kChirpMinSeconds, mini::kChirpMaxSeconds)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                if (off_) {
+                    return std::unexpected(std::string("The Mini is switched off."));
+                }
+                StartChirp(properties["seconds"].value<int>());
+                return true;
+            });
         mcp_server.AddTool("self.taco.set_spicy",
             "Switch the taco's Spicy faces on or off.",
             PropertyList({Property("on", kPropertyTypeBoolean)}),
@@ -1391,6 +1941,19 @@ protected:
 
     // The last step of a board's start.
     void FinishStart() {
+        {
+            Settings settings("charm", true);
+            boots_ = settings.GetInt("boots", 0) + 1;
+            settings.SetInt("boots", boots_);
+            // A game that ended just before the Mini went off is still owed to the server.
+            mini::GameResult owed;
+            if (mini::UnpackGameResult(settings.GetString("game_res", ""), &owed)) {
+                std::lock_guard<std::mutex> lock(game_mutex_);
+                game_result_ = owed;
+                game_pending_ = true;
+            }
+        }
+        ESP_LOGI(TAG, "start number %d, after: %s", boots_, mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
             display_->wifi().OnConnectFailed(ssid, reason, chosen);
         });
@@ -1420,6 +1983,24 @@ public:
         WifiBoard::SetNetworkEventCallback([this, callback](NetworkEvent event, const std::string& data) {
             if (event == NetworkEvent::Connected) {
                 display_->wifi().OnConnected(data);
+                // Before the Mini talks to the server, find out whether this network is open or wants something
+                // on a web page first (mini_portal.h). The rest of the firmware hears "connected" when that is
+                // settled. If a page still stands in the way, the Mini goes on only when the server's address is
+                // https, where such a page can read nothing the Mini sends. A test build for a plain http server
+                // waits instead.
+                portal_.Check(data, [callback, data](bool passed) {
+                    if (!passed && strncmp(CONFIG_OTA_URL, "https://", 8) != 0) {
+                        ESP_LOGW(TAG, "portal: not talking to a plain http server through a network with a sign-in page");
+                        return;
+                    }
+                    if (callback) {
+                        callback(NetworkEvent::Connected, data);
+                    }
+                });
+                return;
+            }
+            if (event == NetworkEvent::Disconnected) {
+                portal_.Cancel();
             }
             if (callback) {
                 callback(event, data);
@@ -1497,6 +2078,43 @@ public:
         cJSON_AddNumberToObject(memory, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         cJSON_AddNumberToObject(memory, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
         cJSON_AddNumberToObject(memory, "min_free", esp_get_minimum_free_heap_size());
+
+        // The battery, from the power chip. With no battery attached: percent 0, charging false, millivolts 0, and
+        // present false. present is one more than the server asked for, so it can tell "no battery" from "empty".
+        mini::PowerNow now = Power();
+        cJSON* power = cJSON_AddObjectToObject(root, "power");
+        cJSON_AddNumberToObject(power, "percent", now.percent);
+        cJSON_AddBoolToObject(power, "charging", now.charging);
+        cJSON_AddBoolToObject(power, "usb", now.usb);
+        cJSON_AddNumberToObject(power, "millivolts", now.millivolts);
+        cJSON_AddBoolToObject(power, "present", now.present);
+
+        // Wi-Fi sign-in pages: "none", "accepted", "signed_in", or "blocked", for the network the Mini is on.
+        cJSON_AddStringToObject(root, "wifi_portal", mini::PortalStateName(portal_.state()));
+
+        // Health. ssid_known: the Mini is on Wi-Fi, and the network is one it has saved.
+        auto& wifi = WifiManager::GetInstance();
+        bool ssid_known = false;
+        if (wifi.IsConnected()) {
+            std::string ssid = wifi.GetSsid();
+            for (const auto& item : SsidManager::GetInstance().GetSsidList()) {
+                ssid_known = ssid_known || item.ssid == ssid;
+            }
+        }
+        cJSON* health = cJSON_AddObjectToObject(root, "health");
+        cJSON_AddNumberToObject(health, "rssi", wifi.IsConnected() ? wifi.GetRssi() : 0);
+        cJSON_AddBoolToObject(health, "ssid_known", ssid_known);
+        cJSON_AddNumberToObject(health, "uptime_s", static_cast<double>(esp_timer_get_time() / 1000000));
+        cJSON_AddNumberToObject(health, "boots", boots_);
+        cJSON_AddStringToObject(health, "reset_reason", mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
+        cJSON_AddNumberToObject(health, "min_heap", esp_get_minimum_free_heap_size());
+        // The power chip's own temperature, which it already measures. null when the reading is not usable.
+        float celsius = 0;
+        if (pmic_ != nullptr && pmic_->GetTemperature(celsius)) {
+            cJSON_AddNumberToObject(health, "temp_c", static_cast<int>(celsius * 10 + (celsius < 0 ? -0.5f : 0.5f)) / 10.0);
+        } else {
+            cJSON_AddNullToObject(health, "temp_c");
+        }
 
         char* text = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);

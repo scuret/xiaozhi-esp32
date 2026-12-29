@@ -1233,6 +1233,9 @@ endif()
 if(EXISTS "${PROJECT_DIR}/components/taco/CMakeLists.txt")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA taco)
 endif()
+# Mini Taco: mini_portal.cc asks plain web addresses whether a Wi-Fi network is open. Like the line above, this
+# cannot depend on the board. A board that does not use it links none of it.
+list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_http_client)
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
                     INCLUDE_DIRS ${INCLUDE_DIRS}

@@ -26,15 +26,32 @@
 #define MOTION_SCREEN_SIGN -1
 #define MOTION_UP_AXIS 1
 
+// A bring-up aid (MiniDisplay::WatchTouch in ../mini_common/mini_board.h): 1 draws a small bright dot where each
+// touch lands and logs it, so anyone can see whether touches land where the finger is. On for now, while this
+// board's touch is being checked. Set it to 0 once that is settled.
+// What the documents say: Waveshare's own code for this board passes the touch chip's numbers straight to the
+// screen, 368 by 448, with no swap, mirror, scale, or offset, on both the first board and V2
+// (waveshare_boards 0.4.1, boards/esp32_s3_touch_amoled_1_8/board_devices.yaml, and the Arduino V2 examples).
+// The 16 columns V2's picture starts at are added inside the panel driver and never reach touch. This build does
+// the same, so no correction is made here. If the dot shows a steady error, correct it in this board's file.
+#define MINI_TOUCH_DOT 1
+
 namespace mini_layout {
 
 // This board has BOOT and PWR only. A short click of BOOT is one step of the volume, and holding it is talking.
 constexpr bool kHasVolumeButton = false;
 
-// The Wi-Fi screen (mini_wifi.cc), on a screen 368 wide and 448 tall. The keyboard runs almost edge to edge with
-// small gaps, which gives ten keys of about 33 px. The keyboard takes whatever height is left, about 50 px a row.
+// How far outside a button a touch still counts, in pixels (../mini_common/mini_touch.h). This screen is small:
+// a 64 px button is about 5 mm tall. Kept to half the smallest gap between two buttons (12 px), so no two overlap.
+constexpr int kTouchSlop = 6;
+
+// The Wi-Fi screen (mini_wifi.cc), on a screen 368 wide and 448 tall. The keyboard runs edge to edge with small
+// gaps, which gives ten keys of 35 px, under 3 mm: the widest ten keys can be here. A touch in a gap goes to the
+// nearest key (LVGL does that). The keyboard takes whatever height is left, about 55 px a row.
+// Keys this small count when the finger lifts, and a held key shows its character above the finger.
+constexpr bool kWifiKeysOnLift = true;
 constexpr int kWifiListPad = 16;      // left and right of the network list
-constexpr int kWifiKeysPad = 4;       // left and right of the keyboard view
+constexpr int kWifiKeysPad = 0;       // left and right of the keyboard view
 constexpr int kWifiKeysTop = 22;      // above the keyboard view's first line
 constexpr int kWifiAskPad = 30;       // left and right of a question
 constexpr int kWifiRowPad = 12;       // left and right of a row of buttons
@@ -42,8 +59,8 @@ constexpr int kWifiStatusW = 300;     // the line under "Wi-Fi"
 constexpr int kWifiHintW = 296;       // the line over the password box
 constexpr int kWifiFieldW = 336;      // the password box
 constexpr int kWifiFieldChars = 16;   // how much of a long password shows
-constexpr int kWifiKeysW = 360;       // the keyboard, ten keys across
-constexpr int kWifiKeyGapX = 3;
+constexpr int kWifiKeysW = 368;       // the keyboard, ten keys across
+constexpr int kWifiKeyGapX = 2;
 constexpr int kWifiKeyGapY = 6;
 constexpr int kWifiNameW = 196;       // a network's name in its row
 constexpr int kWifiPhoneGrow = 2;     // "Use a phone" is twice as wide as "Close", so its words fit

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "mini_layout.h"
+#include "mini_touch.h"
 #include "mini_logic.h"
 
 namespace {
@@ -144,8 +145,10 @@ void MiniStory::Begin(Display* display, ChoiceFn on_choice, std::function<void()
     lv_obj_align(row_, LV_ALIGN_BOTTOM_MID, 0, -36);
     lv_obj_remove_flag(row_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(row_, LV_OBJ_FLAG_CLICKABLE);
+    mini::ForgiveRow(row_);
     for (int i = 0; i < 2; i++) {
         button_[i] = lv_button_create(row_);
+        mini::Forgive(button_[i]);
         lv_obj_set_size(button_[i], LV_PCT(100), 68);
         lv_obj_set_style_radius(button_[i], 34, 0);
         lv_obj_set_style_bg_color(button_[i], lv_color_white(), 0);

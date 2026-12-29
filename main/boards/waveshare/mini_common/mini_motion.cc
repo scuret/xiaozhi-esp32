@@ -49,7 +49,8 @@ void MiniMotion::Tick() {
     if (!found_ || errors_ >= kMaxErrors) {
         return;
     }
-    if (!enabled_) {
+    const bool game = game_;
+    if (!enabled_ && !game) {
         if (face_down_) {
             face_down_ = false;
             if (hooks_.face_down) hooks_.face_down(false);
@@ -71,7 +72,7 @@ void MiniMotion::Tick() {
         face_down_ = out.face_down;
         if (hooks_.face_down) hooks_.face_down(face_down_);
     }
-    if (face_down_) {
+    if (face_down_ || game) {
         return;
     }
     if (out.shake && hooks_.shake) hooks_.shake();

@@ -145,6 +145,23 @@ public:
         return out;
     }
 
+    // For the tilt games: how far the Mini is tipped, from the same smoothed reading, in g (0.17 is about 10 degrees).
+    // right: the right edge is lower. down: the bottom edge is lower, which is toward a child holding it.
+    // False until a reading has come and the board has said which way the chip sits.
+    bool Tilt(float* right, float* down) const {
+        Learned l = learned();
+        if (!started_ || l.screen == 0 || l.up == 0) {
+            return false;
+        }
+        float ux = l.up == 1 ? 1.f : l.up == 2 ? -1.f : 0.f;
+        float uy = l.up == 3 ? 1.f : l.up == 4 ? -1.f : 0.f;
+        float rx = uy * l.screen, ry = -ux * l.screen;
+        // What the chip reads points up, so the low edge is the one the reading leans away from.
+        *right = -(gx_ * rx + gy_ * ry);
+        *down = gx_ * ux + gy_ * uy;
+        return true;
+    }
+
 private:
     static constexpr float kShakeJerk = 1.2f;   // g between two readings
     static constexpr int kShakeJolts = 4;
@@ -718,6 +735,65 @@ inline StoryBox FitStoryShape(StoryBox s, bool round, int screen_w, int screen_h
     if (out.h < 2) out.h = 2;
     return out;
 }
+
+// ---------- The battery, from the power chip (AXP2101) ----------
+// The chip's own words: register 0x00 bit 3 says a battery is there and bit 5 says USB power is good; register 0x01
+// bits 6 and 5 say which way the battery's current runs (1 is charging); 0xA4 is the gauge's percent; 0x34 and 0x35
+// are the battery's voltage in millivolts, 14 bits. With no battery the gauge reads 0, and that is reported as it
+// is: percent 0, charging false, present false.
+struct PowerNow {
+    bool present = false;   // a battery is attached
+    int percent = 0;
+    bool charging = false;
+    bool usb = false;
+    int millivolts = 0;
+    bool operator==(const PowerNow& o) const {
+        return present == o.present && percent == o.percent && charging == o.charging && usb == o.usb && millivolts == o.millivolts;
+    }
+};
+inline PowerNow DecodePower(bool read_ok, uint8_t status1, uint8_t status2, uint8_t percent_reg, uint8_t vbat_high, uint8_t vbat_low) {
+    PowerNow p;
+    if (!read_ok) {
+        return p;
+    }
+    p.present = (status1 & 0x08) != 0;
+    p.usb = (status1 & 0x20) != 0;
+    if (p.present) {
+        p.percent = percent_reg > 100 ? 100 : percent_reg;
+        p.charging = ((status2 >> 5) & 0x03) == 1;
+        p.millivolts = ((vbat_high & 0x3F) << 8) | vbat_low;
+    }
+    return p;
+}
+constexpr int kLowBatteryPercent = 15;
+// The sleepy face and the low-battery mark: a battery that is there, is not charging, and is under 15 percent.
+// On USB with the gauge at 0 there is no battery to run down (or the chip cannot see one), so that is never "low".
+inline bool LowBattery(const PowerNow& p) {
+    return p.present && !p.charging && !(p.usb && p.percent == 0) && p.percent < kLowBatteryPercent;
+}
+inline bool ChargingMark(const PowerNow& p) { return p.present && p.charging; }
+
+// ---------- Health ----------
+// Why the Mini last started, in a short word for the server. The numbers are ESP-IDF's esp_reset_reason_t, and
+// mini_board.h checks at build time that they still are.
+inline const char* ResetReasonName(int reason) {
+    switch (reason) {
+        case 1: return "power_on";    // ESP_RST_POWERON
+        case 3: return "software";    // ESP_RST_SW
+        case 4: return "panic";       // ESP_RST_PANIC
+        case 5:                       // ESP_RST_INT_WDT
+        case 6:                       // ESP_RST_TASK_WDT
+        case 7: return "watchdog";    // ESP_RST_WDT
+        case 8: return "deep_sleep";  // ESP_RST_DEEPSLEEP
+        case 9: return "brownout";    // ESP_RST_BROWNOUT
+        default: return "other";      // unknown, the reset pin, SDIO, USB, JTAG, and the rest
+    }
+}
+
+// ---------- Find my Taco ----------
+constexpr int kChirpMinSeconds = 3, kChirpMaxSeconds = 30;
+constexpr uint32_t kChirpEveryMs = 1500;  // one chime this often
+inline int ClampChirpSeconds(int s) { return s < kChirpMinSeconds ? kChirpMinSeconds : s > kChirpMaxSeconds ? kChirpMaxSeconds : s; }
 
 }  // namespace mini
 

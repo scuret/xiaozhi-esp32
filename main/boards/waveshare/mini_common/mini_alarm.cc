@@ -7,6 +7,7 @@
 #include <esp_log.h>
 
 #include "mini_layout.h"
+#include "mini_touch.h"
 #include "settings.h"
 
 #define TAG "MiniAlarm"
@@ -57,6 +58,7 @@ void MiniAlarm::Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hooks
 
     lv_obj_t* stop = lv_button_create(panel_);
     lv_obj_set_size(stop, mini_layout::kAlarmStopW, 96);
+    mini::Forgive(stop);
     lv_obj_set_style_radius(stop, 48, 0);
     lv_obj_set_style_bg_color(stop, lv_color_hex(0x402000), 0);
     lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, 0);
