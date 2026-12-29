@@ -202,6 +202,25 @@ public:
             lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
         }
     }
+    // LVGL task. "Off" on the charger: a black cover over everything that also swallows every touch.
+    void SetAsleep(bool asleep) {
+        if (cover_ == nullptr) {
+            if (!asleep) {
+                return;
+            }
+            cover_ = lv_obj_create(lv_layer_sys());
+            lv_obj_remove_style_all(cover_);
+            lv_obj_set_size(cover_, LV_PCT(100), LV_PCT(100));
+            lv_obj_set_style_bg_color(cover_, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(cover_, LV_OPA_COVER, 0);
+            lv_obj_add_flag(cover_, LV_OBJ_FLAG_CLICKABLE);
+        }
+        if (asleep) {
+            lv_obj_remove_flag(cover_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(cover_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     // LVGL task. Lying on its screen: a sleepy resting face.
     void SetFaceDown(bool down) {
         face_down_ = down;
@@ -252,6 +271,7 @@ private:
     lv_obj_t* warm_ = nullptr;
     std::atomic<bool> bedtime_{false};
     std::atomic<bool> face_down_{false};
+    lv_obj_t* cover_ = nullptr;
 };
 
 class CustomBacklight : public Backlight {
@@ -336,6 +356,14 @@ private:
     static constexpr const char* kDictateNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{}}";
     std::atomic<int64_t> last_busy_s_{0};
     std::atomic<bool> dimmed_{false};
+    // Mini Taco: "off" while on the charger. The power chip will not cut the power with USB in, so the Mini goes
+    // dark and deaf until PWR or the volume button is pressed. The wake-up alarm still rings.
+    std::atomic<bool> asleep_{false};
+    // The PWR key as the power chip itself reports it, read over I2C. This does not depend on pin 16.
+    MiniI2c key_i2c_;
+    bool key_ok_ = false;
+    int64_t pwr_click_ms_ = 0;
+    int64_t pwr_hold_ms_ = 0;
     // Mini Taco: shake and tilt play, and the wake-up alarm with the clock chip.
     MiniMotion motion_;
     MiniAlarm alarm_;
@@ -346,6 +374,9 @@ private:
     static int64_t NowSeconds() { return esp_timer_get_time() / 1000000; }
 
     void MarkBusy() {
+        if (asleep_) {
+            return;
+        }
         last_busy_s_ = NowSeconds();
         if (dimmed_.exchange(false)) {
             GetBacklight()->RestoreBrightness();
@@ -361,6 +392,13 @@ private:
             // The wake-up light sets the brightness itself, and the Mini must not doze off under it.
             last_busy_s_ = NowSeconds();
             power_save_timer_->WakeUp();
+            return;
+        }
+        if (asleep_) {
+            power_save_timer_->WakeUp();  // on the charger the stock timer must not try to cut the power
+            if (GetBacklight()->brightness() != 0) {
+                GetBacklight()->SetBrightness(0);  // the server may have set it since
+            }
             return;
         }
         if (state == kDeviceStateListening || state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
@@ -409,6 +447,8 @@ private:
             DisplayLockGuard lock(display_);
             lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->LineTick(); },
                             kLineTickMs, this);
+            lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->KeyTick(); },
+                            150, this);
             // Mini Taco: while a Wi-Fi password is being spoken, the server is told so three times a second, on
             // the same line the sound travels on. The server treats sound as a password only while these arrive,
             // and the Mini asks the person to speak only once the server has answered. So a spoken password can
@@ -434,6 +474,8 @@ private:
             auto& app = Application::GetInstance();
             app.Schedule([]() {
                 auto& app = Application::GetInstance();
+                auto& board = Board::GetInstance();
+                board.GetDisplay()->ShowNotification("Volume " + std::to_string(board.GetAudioCodec()->output_volume()), 2000);
                 if (app.GetDeviceState() == kDeviceStateIdle) {
                     app.PlaySound(Lang::Sounds::OGG_POPUP);
                 }
@@ -481,6 +523,18 @@ private:
     void InitializeAxp2101() {
         ESP_LOGI(TAG, "Init AXP2101");
         pmic_ = new Pmic(i2c_bus_, 0x34);
+        // The power chip's own PWR key reports: a short press and a 2 second hold. A 4 second hold still cuts the
+        // power whatever the firmware is doing.
+        key_ok_ = key_i2c_.Begin(i2c_bus_, 0x34);
+        uint8_t enabled = 0;
+        if (key_ok_ && key_i2c_.Read(0x41, &enabled, 1)) {
+            key_i2c_.Write(0x41, static_cast<uint8_t>(enabled | 0x0C));
+            key_i2c_.Write(0x27, 0x20);  // report a hold at 2 s, cut the power at 4 s, switch on at a short press
+            key_i2c_.Write(0x49, 0x0F);
+        } else {
+            key_ok_ = false;
+            ESP_LOGW(TAG, "the power chip's key reports are not available");
+        }
     }
 
     void InitializeSpi() {
@@ -503,6 +557,10 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
+            if (asleep_) {
+                Wake();
+                return;
+            }
             MarkBusy();
             app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/hold\",\"params\":{}}");
             app.StartListening();
@@ -518,7 +576,7 @@ private:
         // still off, and cuts the power after a 4 second hold whatever the firmware is doing. The firmware also
         // sees the button, so a 2 second hold says goodbye and switches off cleanly, and a short press wakes a
         // dimmed screen. On a charger the power chip may keep the Mini on.
-        power_button_.OnClick([this]() { MarkBusy(); });
+        power_button_.OnClick([this]() { OnPwrClick("pin"); });
 
         // Mini Taco: the third button, marked IO18, is the volume. Each press is one step louder, and from the
         // loudest it goes back round to the quietest. The server keeps the volume, inside what the grown-up
@@ -529,24 +587,120 @@ private:
             if (state != kDeviceStateIdle && state != kDeviceStateSpeaking && state != kDeviceStateListening) {
                 return;  // starting, setting up Wi-Fi, pairing or updating
             }
+            if (asleep_) {
+                Wake();
+                return;
+            }
             MarkBusy();
+            // Something to see at once, so a press is never silent. The number follows when the server answers.
+            display_->ShowNotification("Volume", 1500);
             app.StayConnected();  // if the line had closed, open it first: both run in order on the main task
             app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/volume\",\"params\":{}}");
             esp_timer_stop(volume_beep_timer_);
             esp_timer_start_once(volume_beep_timer_, 700 * 1000);
         });
-        power_button_.OnLongPress([this]() {
-            ESP_LOGI(TAG, "PWR held: switching off");
+        power_button_.OnLongPress([this]() { OnPwrHold("pin"); });
+    }
+
+    // Mini Taco: PWR is read two ways, because nobody has measured which works on this board: on pin 16, and from
+    // the power chip's own key reports. Whichever sees the press first acts, and the other is ignored.
+    void OnPwrClick(const char* via) {
+        int64_t now = esp_timer_get_time() / 1000;
+        if (now - pwr_click_ms_ < 700 || now - pwr_hold_ms_ < 3000) {
+            return;
+        }
+        pwr_click_ms_ = now;
+        ESP_LOGI(TAG, "PWR pressed (%s)", via);
+        ButtonNote("pwr", via);
+        if (asleep_) {
+            Wake();
+        } else {
+            MarkBusy();
+        }
+    }
+    void OnPwrHold(const char* via) {
+        int64_t now = esp_timer_get_time() / 1000;
+        if (now - pwr_hold_ms_ < 3000) {
+            return;
+        }
+        pwr_hold_ms_ = now;
+        ESP_LOGI(TAG, "PWR held (%s)", via);
+        ButtonNote("pwr_hold", via);
+        if (asleep_) {
+            Wake();
+            return;
+        }
+        Application::GetInstance().Schedule([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateSpeaking) {
+                app.AbortSpeaking(kAbortReasonNone);
+            } else if (app.GetDeviceState() == kDeviceStateListening) {
+                app.StopListening();
+            }
             display_->SetChatMessage("system", "Goodbye!");
             vTaskDelay(pdMS_TO_TICKS(900));
-            pmic_->PowerOff();
+            display_->SetChatMessage("system", "");
+            if (pmic_->IsDischarging()) {
+                pmic_->PowerOff();
+                vTaskDelay(pdMS_TO_TICKS(1500));  // still here: the power chip kept the Mini on
+            }
+            Sleep();
         });
+    }
+    // Main task. "Off" while the power stays on: dark, deaf, and off the line.
+    void Sleep() {
+        ESP_LOGI(TAG, "asleep until PWR or the volume button");
+        asleep_ = true;
+        dimmed_ = false;
+        Application::GetInstance().RestWhenIdle();
+        {
+            DisplayLockGuard lock(display_);
+            display_->SetAsleep(true);
+        }
+        GetBacklight()->SetBrightness(0);
+    }
+    void Wake() {
+        if (!asleep_.exchange(false)) {
+            return;
+        }
+        ESP_LOGI(TAG, "awake");
+        Application::GetInstance().Schedule([this]() {
+            {
+                DisplayLockGuard lock(display_);
+                display_->SetAsleep(false);
+            }
+            GetBacklight()->RestoreBrightness();
+            MarkBusy();
+        });
+    }
+    // LVGL task, a few times a second: what the power chip saw on its PWR key since the last look.
+    void KeyTick() {
+        uint8_t seen = 0;
+        if (!key_ok_ || !key_i2c_.Read(0x49, &seen, 1) || (seen & 0x0C) == 0) {
+            return;
+        }
+        key_i2c_.Write(0x49, static_cast<uint8_t>(seen & 0x0F));  // written back, the bits clear
+        if (seen & 0x04) {
+            OnPwrHold("chip");
+        } else {
+            OnPwrClick("chip");
+        }
+    }
+    // Tells the server which button was seen and how, so its log shows what this board's buttons really do.
+    void ButtonNote(const char* name, const char* via) {
+        cJSON* params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "name", name);
+        cJSON_AddStringToObject(params, "via", via);
+        SendNote("notifications/button", params);
     }
 
     // Mini Taco: a tap on the taco starts a question, and the server ends it after a pause. A tap while he listens
     // sends the question now, and a tap while he talks stops him.
     void OnTacoTap() {
         auto& app = Application::GetInstance();
+        if (asleep_) {
+            return;
+        }
         MarkBusy();
         switch (app.GetDeviceState()) {
             case kDeviceStateIdle:
@@ -597,6 +751,9 @@ private:
         });
         alarm_.Begin(i2c_bus_, display_, {
             .light = [this](int percent) {
+                if (asleep_.exchange(false)) {
+                    display_->SetAsleep(false);  // LVGL task: the alarm wakes a Mini that was switched "off" on its charger
+                }
                 dimmed_ = false;
                 power_save_timer_->WakeUp();
                 if (GetBacklight()->brightness() != percent) {
