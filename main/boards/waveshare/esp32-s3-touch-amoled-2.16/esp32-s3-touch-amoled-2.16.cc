@@ -21,12 +21,17 @@
 #include "settings.h"
 #include "taco_character.h"
 #include "charm_cards.h"
+#include "mini_wifi.h"
 #include "assets/lang_config.h"
 
+#include <algorithm>
 #include <atomic>
+#include <expected>
 #include <cstring>
 #include <cJSON.h>
 #include <esp_timer.h>
+#include <ssid_manager.h>
+#include <wifi_manager.h>
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
@@ -157,12 +162,24 @@ public:
         if (emoji_box_ != nullptr) {
             taco_.Begin(emoji_box_, emoji_label_, emoji_image_);
         }
+        // Mini Taco: a tap on the Wi-Fi icon opens the Wi-Fi screen. The icon is small, so the whole corner counts.
+        lv_obj_t* corner = lv_obj_create(lv_screen_active());
+        lv_obj_remove_style_all(corner);
+        lv_obj_set_size(corner, 136, 84);
+        lv_obj_align(corner, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_add_flag(corner, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(corner, [](lv_event_t* e) { static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->wifi_.Open(); },
+                            LV_EVENT_CLICKED, this);
         // Mini Taco: approval cards and reminder cards cover the taco until they are answered.
         cards_.Begin(this, on_card_answer_);
+        wifi_.Begin(this, wifi_hooks_);
     }
 
     TacoCharacter& taco() { return taco_; }
     CharmCards& cards() { return cards_; }
+    MiniWifi& wifi() { return wifi_; }
+    // Set before SetupUI runs.
+    void SetWifiHooks(MiniWifi::Hooks hooks) { wifi_hooks_ = std::move(hooks); }
     // Set before SetupUI runs.
     void OnCardAnswer(CharmCards::AnswerFn fn) { on_card_answer_ = std::move(fn); }
 
@@ -188,6 +205,8 @@ private:
     TacoCharacter taco_;
     CharmCards cards_;
     CharmCards::AnswerFn on_card_answer_;
+    MiniWifi wifi_;
+    MiniWifi::Hooks wifi_hooks_;
 };
 
 class CustomBacklight : public Backlight {
@@ -267,6 +286,9 @@ private:
     static constexpr uint64_t kHoldNoteUs = 500 * 1000;
     esp_timer_handle_t hold_timer_ = nullptr;
     esp_timer_handle_t volume_beep_timer_ = nullptr;
+    bool no_internet_shown_ = false;
+    static constexpr const char* kDictateStartNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{\"start\":true}}";
+    static constexpr const char* kDictateNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{}}";
     std::atomic<int64_t> last_busy_s_{0};
     std::atomic<bool> dimmed_{false};
 
@@ -290,6 +312,14 @@ private:
         }
         if (state != kDeviceStateIdle || display_ == nullptr) {
             return;  // starting, setting up Wi-Fi, pairing or updating: leave it alone
+        }
+        // Mini Taco: on Wi-Fi, but the server cannot be reached try after try. The usual cause away from home is
+        // a network that wants a sign-in on a web page, which the Mini cannot do. Say so once, and take it back
+        // when the line opens.
+        bool stuck = WifiManager::GetInstance().IsConnected() && app.LineFailing();
+        if (stuck != no_internet_shown_) {
+            no_internet_shown_ = stuck;
+            display_->SetChatMessage("system", stuck ? "This Wi-Fi is not letting me online. It may need a web sign-in. Tap the Wi-Fi icon to pick another." : "");
         }
         int64_t idle = NowSeconds() - last_busy_s_;
         int64_t touch = lv_display_get_inactive_time(nullptr) / 1000;
@@ -319,6 +349,16 @@ private:
             DisplayLockGuard lock(display_);
             lv_timer_create([](lv_timer_t* t) { static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t))->LineTick(); },
                             kLineTickMs, this);
+            // Mini Taco: while a Wi-Fi password is being spoken, the server is told so three times a second, on
+            // the same line the sound travels on. The server treats sound as a password only while these arrive,
+            // and the Mini asks the person to speak only once the server has answered. So a spoken password can
+            // never be taken for a question, and a question can never be taken for a password.
+            lv_timer_create([](lv_timer_t* t) {
+                auto self = static_cast<WaveshareEsp32s3TouchAMOLED2inch16*>(lv_timer_get_user_data(t));
+                if (self->display_->wifi().Dictating() && Application::GetInstance().GetDeviceState() == kDeviceStateListening) {
+                    Application::GetInstance().SendMcpMessage(kDictateNote);
+                }
+            }, 300, this);
         }
         // While the side button is held, the server is told so twice a second. It then listens until the button
         // is let go, and does not end the question at a pause the way it does after a tap.
@@ -526,6 +566,28 @@ private:
                                         DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
         display_->taco().OnTap([this]() { OnTacoTap(); });
         display_->OnCardAnswer([this](const std::string& id, const char* answer, bool read) { OnCardAnswer(id, answer, read); });
+        display_->SetWifiHooks({
+            .busy = [this]() { MarkBusy(); },
+            .phone_setup = [this]() { EnterWifiConfigMode(); },
+            // Hearing a password needs the server, so the Mini must be idle and online.
+            .listen_start = [this]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() != kDeviceStateIdle || !WifiManager::GetInstance().IsConnected()) {
+                    return false;
+                }
+                MarkBusy();
+                app.SendMcpMessage(kDictateStartNote);
+                app.StartListening();
+                return true;
+            },
+            .listen_stop = []() {
+                auto& app = Application::GetInstance();
+                DeviceState state = app.GetDeviceState();
+                if (state == kDeviceStateListening || state == kDeviceStateConnecting) {
+                    app.StopListening();
+                }
+            },
+        });
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
     }
@@ -564,13 +626,8 @@ private:
     // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
-        mcp_server.AddTool("self.system.reconfigure_wifi",
-            "End this conversation and enter WiFi configuration mode.\n"
-            "**CAUTION** You must ask the user to confirm this action.",
-            PropertyList(), [this](const PropertyList& properties) {
-                EnterWifiConfigMode();
-                return true;
-            });
+        // Mini Taco: the stock tool that starts the phone hotspot page from a message is left out. The page is an
+        // open network, so it is started only by a person at the Mini (the Wi-Fi screen's "Use a phone").
 
         // Mini Taco: the server's own tools. Claude is never given these; the Taco server calls them itself.
         mcp_server.AddTool("self.card.show",
@@ -588,6 +645,78 @@ private:
             PropertyList({Property("id", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 display_->cards().Clear(properties["id"].value<std::string>());
+                return true;
+            });
+        // Mini Taco: Wi-Fi. The admin page reads the names of the saved networks, adds one before a trip, and
+        // forgets one. A saved password never leaves the Mini: there is no tool that returns it.
+        mcp_server.AddTool("self.wifi.list",
+            "The names of the saved Wi-Fi networks and the one in use. Never a password.",
+            PropertyList(), [this](const PropertyList& properties) -> ToolResult {
+                auto& wifi = WifiManager::GetInstance();
+                auto needs = wifi.GetAuthFailed();
+                cJSON* root = cJSON_CreateObject();
+                cJSON_AddStringToObject(root, "current", wifi.IsConnected() ? wifi.GetSsid().c_str() : "");
+                cJSON* saved = cJSON_AddArrayToObject(root, "saved");
+                for (const auto& item : SsidManager::GetInstance().GetSsidList()) {
+                    cJSON* one = cJSON_CreateObject();
+                    cJSON_AddStringToObject(one, "ssid", item.ssid.c_str());
+                    cJSON_AddBoolToObject(one, "needs_password", std::find(needs.begin(), needs.end(), item.ssid) != needs.end());
+                    cJSON_AddItemToArray(saved, one);
+                }
+                cJSON_AddNumberToObject(root, "max", 10);
+                char* text = cJSON_PrintUnformatted(root);
+                cJSON_Delete(root);
+                std::string result = text != nullptr ? text : "{}";
+                cJSON_free(text);
+                return result;
+            });
+        mcp_server.AddTool("self.wifi.add",
+            "Save a Wi-Fi network, or change the password of a saved one. An empty password means the network has none.",
+            PropertyList({Property("ssid", kPropertyTypeString), Property("password", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                auto ssid = properties["ssid"].value<std::string>();
+                auto password = properties["password"].value<std::string>();
+                if (ssid.empty() || ssid.size() > 32) {
+                    return std::unexpected(std::string("A network name is 1 to 32 characters."));
+                }
+                if (!password.empty() && (password.size() < MiniWifi::kMinPassword || password.size() > MiniWifi::kMaxPassword)) {
+                    return std::unexpected(std::string("A Wi-Fi password is 8 to 63 characters."));
+                }
+                for (unsigned char ch : ssid + password) {
+                    if (ch < 0x20 || ch == 0x7f) {
+                        return std::unexpected(std::string("That has a character Wi-Fi cannot use."));
+                    }
+                }
+                // A full list is not added to from far away: the network pushed out could be the one at home.
+                auto saved = SsidManager::GetInstance().GetSsidList();
+                bool known = std::any_of(saved.begin(), saved.end(), [&ssid](const auto& item) { return item.ssid == ssid; });
+                if (!known && saved.size() >= 10) {
+                    return std::unexpected(std::string("Ten networks are saved. Forget one first."));
+                }
+                SsidManager::GetInstance().AddSsid(ssid, password);
+                return true;
+            });
+        mcp_server.AddTool("self.wifi.forget",
+            "Forget a saved Wi-Fi network by its name.",
+            PropertyList({Property("ssid", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                if (!SsidManager::GetInstance().RemoveSsid(properties["ssid"].value<std::string>())) {
+                    return std::unexpected(std::string("That network is not saved."));
+                }
+                return true;
+            });
+        // A spoken password: the server says it is listening for one, then sends what it heard.
+        mcp_server.AddTool("self.wifi.dictate_ready",
+            "The server is ready to hear a spoken Wi-Fi password.",
+            PropertyList(), [this](const PropertyList& properties) {
+                display_->wifi().OnDictateReady();
+                return true;
+            });
+        mcp_server.AddTool("self.wifi.dictated",
+            "The characters heard for a spoken Wi-Fi password, or why none were.",
+            PropertyList({Property("text", kPropertyTypeString), Property("error", kPropertyTypeString)}),
+            [this](const PropertyList& properties) {
+                display_->wifi().OnDictated(properties["text"].value<std::string>(), properties["error"].value<std::string>());
                 return true;
             });
         mcp_server.AddTool("self.taco.set_spicy",
@@ -614,6 +743,32 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeLineTimer();
+        WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
+            display_->wifi().OnConnectFailed(ssid, reason, chosen);
+        });
+    }
+
+    // Mini Taco: with no saved network, or none of them near, the Wi-Fi screen opens. The station keeps looking
+    // in the background and joins a network it knows the moment one appears, which closes the screen again.
+    // The stock firmware started the phone hotspot page here, which left a Mini away from home stuck on it.
+    bool OnNoKnownNetwork(bool have_saved) override {
+        display_->wifi().Open(have_saved ? "No known Wi-Fi nearby" : "Pick a network", true);
+        return true;
+    }
+
+    // Mini Taco: the phone setup page is an open network, so it must not be able to point the Mini at another
+    // server. With the advanced settings left out, the page can only save a Wi-Fi network.
+    bool PortalAdvancedSettings() override { return false; }
+
+    void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback([this, callback](NetworkEvent event, const std::string& data) {
+            if (event == NetworkEvent::Connected) {
+                display_->wifi().OnConnected(data);
+            }
+            if (callback) {
+                callback(event, data);
+            }
+        });
     }
 
     virtual AudioCodec* GetAudioCodec() override {

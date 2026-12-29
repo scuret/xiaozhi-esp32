@@ -88,6 +88,11 @@ Ota::~Ota() {
 }
 
 std::string Ota::GetCheckVersionUrl() {
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+    // Mini Taco: the server is fixed when the firmware is built. An address saved on the board (the stock phone
+    // setup page could save one) is never used, so nothing typed into the board can point it at another server.
+    return CONFIG_OTA_URL;
+#else
     Settings settings("wifi", false);
     std::string url = settings.GetString("ota_url");
     if (!IsValidUrl(url)) {
@@ -98,6 +103,7 @@ std::string Ota::GetCheckVersionUrl() {
         url = CONFIG_OTA_URL;
     }
     return url;
+#endif
 }
 
 std::unique_ptr<Http> Ota::SetupHttp() {

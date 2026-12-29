@@ -32,6 +32,15 @@ protected:
     void StartWifiConfigMode();
 
     /**
+     * Mini Taco: called when there is no saved network, or none of the saved ones was joined in time.
+     * A board that returns true shows its own network list and keeps looking; the phone hotspot page is not started.
+     * May run on the timer task.
+     */
+    virtual bool OnNoKnownNetwork(bool have_saved) { return false; }
+    // Whether the phone setup page offers its advanced settings, which include a custom update address.
+    virtual bool PortalAdvancedSettings() { return true; }
+
+    /**
      * WiFi connection timeout callback
      */
     static void OnWifiConnectTimeout(void* arg);

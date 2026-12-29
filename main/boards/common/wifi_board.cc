@@ -57,7 +57,9 @@ void WifiBoard::StartNetwork() {
     WifiManagerConfig config;
     config.ssid_prefix = "Xiaozhi";
     config.language = Lang::CODE;
-    config.advanced_groups = MakeXiaozhiPortalSettings();
+    if (PortalAdvancedSettings()) {
+        config.advanced_groups = MakeXiaozhiPortalSettings();
+    }
 
     // Set a DHCP hostname so the router shows a friendly name instead of "espressif".
     // Uses the same "<prefix>-<last 2 MAC bytes>" scheme as the config AP SSID.
@@ -110,6 +112,11 @@ void WifiBoard::TryWifiConnect() {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
         vTaskDelay(pdMS_TO_TICKS(1500));
+        if (OnNoKnownNetwork(false)) {
+            // The board shows its own list. The station runs so the list has something to scan with.
+            WifiManager::GetInstance().StartStation();
+            return;
+        }
         StartWifiConfigMode();
     }
 }
@@ -161,6 +168,10 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+    if (board->OnNoKnownNetwork(true)) {
+        ESP_LOGW(TAG, "WiFi connection timeout, the board shows its own list and the station keeps looking");
+        return;
+    }
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
     WifiManager::GetInstance().StopStation();
