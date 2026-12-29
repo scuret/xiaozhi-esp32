@@ -1,7 +1,7 @@
 #include "assets.h"
 #include "application.h"
 #include "board.h"
-#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
+#include "boards/waveshare/mini_common/mini_logic.h"
 #include "cjson_utils.h"
 #include "display.h"
 #include "lvgl_theme.h"

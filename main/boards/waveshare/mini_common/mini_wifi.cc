@@ -10,7 +10,7 @@
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
-#include "config.h"
+#include "mini_layout.h"
 
 #define TAG "MiniWifi"
 
@@ -86,14 +86,14 @@ lv_obj_t* ButtonRow(lv_obj_t* parent) {
     lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(row, 12, 0);
-    lv_obj_set_style_pad_hor(row, 30, 0);  // the screen's corners are round
+    lv_obj_set_style_pad_hor(row, mini_layout::kWifiRowPad, 0);  // the screen's corners are round
     return row;
 }
 
-lv_obj_t* MakeView(lv_obj_t* parent, int pad_hor) {
+lv_obj_t* MakeView(lv_obj_t* parent, int pad_hor, int pad_top = 30) {
     lv_obj_t* view = Plain(parent);
     lv_obj_set_size(view, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_pad_top(view, 30, 0);
+    lv_obj_set_style_pad_top(view, pad_top, 0);
     lv_obj_set_style_pad_bottom(view, 14, 0);
     lv_obj_set_style_pad_hor(view, pad_hor, 0);
     lv_obj_set_style_pad_row(view, 8, 0);
@@ -117,12 +117,12 @@ void MiniWifi::Begin(Display* display, Hooks hooks) {
     lv_obj_add_flag(panel_, LV_OBJ_FLAG_CLICKABLE);  // touches stop here, so the taco underneath is not tapped
 
     // ---- The list ----
-    list_view_ = MakeView(panel_, 30);
+    list_view_ = MakeView(panel_, mini_layout::kWifiListPad);
     lv_obj_t* title = lv_label_create(list_view_);
     lv_label_set_text(title, "Wi-Fi");
     lv_obj_set_style_text_color(title, lv_color_hex(kAmber), 0);
     status_ = lv_label_create(list_view_);
-    lv_obj_set_width(status_, 380);
+    lv_obj_set_width(status_, mini_layout::kWifiStatusW);
     lv_label_set_long_mode(status_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(status_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(status_, lv_color_hex(kGray), 0);
@@ -140,20 +140,21 @@ void MiniWifi::Begin(Display* display, Hooks hooks) {
     lv_obj_add_event_cb(close, [](lv_event_t* e) { static_cast<MiniWifi*>(lv_event_get_user_data(e))->DoClose(); },
                         LV_EVENT_CLICKED, this);
     lv_obj_t* phone = Button(row, "Use a phone", 0x333333);
+    lv_obj_set_flex_grow(phone, mini_layout::kWifiPhoneGrow);
     lv_obj_add_event_cb(phone, [](lv_event_t* e) {
         auto self = static_cast<MiniWifi*>(lv_event_get_user_data(e));
         self->ShowAsk(kAskPhone, "Set up Wi-Fi from a phone instead? The Mini makes its own Wi-Fi for the phone to join.", "Yes");
     }, LV_EVENT_CLICKED, this);
 
     // ---- The keyboard ----
-    keys_view_ = MakeView(panel_, 14);
+    keys_view_ = MakeView(panel_, mini_layout::kWifiKeysPad, mini_layout::kWifiKeysTop);
     hint_ = lv_label_create(keys_view_);
-    lv_obj_set_width(hint_, 370);
+    lv_obj_set_width(hint_, mini_layout::kWifiHintW);
     lv_label_set_long_mode(hint_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(hint_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(hint_, lv_color_hex(kAmber), 0);
     lv_obj_t* box = Plain(keys_view_);
-    lv_obj_set_size(box, 424, 54);
+    lv_obj_set_size(box, mini_layout::kWifiFieldW, 54);
     lv_obj_set_style_radius(box, 12, 0);
     lv_obj_set_style_bg_color(box, lv_color_hex(0x1C1C1C), 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
@@ -163,13 +164,13 @@ void MiniWifi::Begin(Display* display, Hooks hooks) {
     lv_obj_set_width(field_, LV_PCT(100));
     lv_obj_align(field_, LV_ALIGN_LEFT_MID, 0, 0);
     matrix_ = lv_buttonmatrix_create(keys_view_);
-    lv_obj_set_width(matrix_, 452);
+    lv_obj_set_width(matrix_, mini_layout::kWifiKeysW);
     lv_obj_set_flex_grow(matrix_, 1);
     lv_obj_set_style_bg_opa(matrix_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(matrix_, 0, 0);
     lv_obj_set_style_pad_all(matrix_, 0, 0);
-    lv_obj_set_style_pad_row(matrix_, 6, 0);
-    lv_obj_set_style_pad_column(matrix_, 5, 0);
+    lv_obj_set_style_pad_row(matrix_, mini_layout::kWifiKeyGapY, 0);
+    lv_obj_set_style_pad_column(matrix_, mini_layout::kWifiKeyGapX, 0);
     lv_obj_set_style_bg_color(matrix_, lv_color_hex(kKey), LV_PART_ITEMS);
     lv_obj_set_style_bg_opa(matrix_, LV_OPA_COVER, LV_PART_ITEMS);
     lv_obj_set_style_radius(matrix_, 10, LV_PART_ITEMS);
@@ -213,7 +214,7 @@ void MiniWifi::Begin(Display* display, Hooks hooks) {
     }, LV_EVENT_CLICKED, this);
 
     // ---- A question, or a message ----
-    ask_view_ = MakeView(panel_, 44);
+    ask_view_ = MakeView(panel_, mini_layout::kWifiAskPad);
     lv_obj_set_flex_align(ask_view_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(ask_view_, 30, 0);
     ask_text_ = lv_label_create(ask_view_);
@@ -524,7 +525,7 @@ void MiniWifi::DrawList() {
         lv_obj_set_user_data(b, reinterpret_cast<void*>(i));
         lv_obj_t* name = lv_label_create(b);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(name, 280);
+        lv_obj_set_width(name, mini_layout::kWifiNameW);
         lv_label_set_text(name, r.ssid.c_str());
         lv_obj_set_style_text_color(name, r.near ? lv_color_white() : lv_color_hex(kGray), 0);
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
@@ -633,7 +634,7 @@ void MiniWifi::OnKey(const char* text) {
 void MiniWifi::DrawField() {
     // The password shows as it is typed: on keys this small that is the only way to get it right.
     // The end is what matters, so a long one shows its last part.
-    constexpr size_t kShown = 22;
+    constexpr size_t kShown = mini_layout::kWifiFieldChars;
     if (password_.empty()) {
         lv_label_set_text(field_, "Type the password");
         lv_obj_set_style_text_color(field_, lv_color_hex(0x666666), 0);

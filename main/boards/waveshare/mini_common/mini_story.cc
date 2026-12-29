@@ -2,11 +2,13 @@
 
 #include <cstring>
 
-#include "config.h"
+#include "mini_layout.h"
+#include "mini_logic.h"
 
 namespace {
 
-// One rectangle or, with round set, one circle or pill. Drawn in order on the 480 x 480 screen.
+// One rectangle or, with round set, one circle or pill. Drawn in order on a 480 x 480 canvas, which
+// mini::FitStoryShape fits to this board's screen. On a 480 x 480 screen nothing moves.
 struct Shape {
     int16_t x, y, w, h;
     uint32_t color;
@@ -180,8 +182,9 @@ void MiniStory::Show(const std::string& id, const std::string& scene, const std:
         const Shape& s = pick->shapes[i];
         lv_obj_t* o = lv_obj_create(art_);
         lv_obj_remove_style_all(o);
-        lv_obj_set_pos(o, s.x, s.y);
-        lv_obj_set_size(o, s.w, s.h);
+        const mini::StoryBox box = mini::FitStoryShape({s.x, s.y, s.w, s.h}, s.round, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        lv_obj_set_pos(o, box.x, box.y);
+        lv_obj_set_size(o, box.w, box.h);
         lv_obj_set_style_bg_color(o, lv_color_hex(s.color), 0);
         lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
         if (s.round) lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);

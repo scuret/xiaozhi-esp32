@@ -16,7 +16,7 @@ namespace mini {
 
 // ---------- Shake, tilt, pick-up, and face down ----------
 // Feed it the motion chip's reading about 20 times a second, in g. Face down and leaning need to know which way
-// the chip sits. The board says so once with Restore (the Mini's config.h holds it: +Z out of the screen and +Y to
+// the chip sits. The board says so once with Restore (the board's mini_layout.h holds it; on the 2.16: +Z out of the screen and +Y to
 // the top, from Waveshare's demos), and then feeds touched as false. Shake and pick-up need neither.
 // It can also learn the mounting from touches: a touch while the Mini lies flat says which side is the screen, and
 // a touch while it stands upright says which way is up. The Mini did that at first and learned the wrong axis on
@@ -595,6 +595,129 @@ private:
     int64_t start_ms_ = 0, last_ms_ = 0;
     uint64_t total_ = 0, got_ = 0;
 };
+
+// ---------- The speaker's volume scale ----------
+// The stock scale runs from 50 dB below full to full, so 80 plays 10 dB down and anything under 40 is close to
+// silent on a small speaker. This scale runs from 30 dB below full at 1 to full at 100, so the whole slider is
+// usable: 80 plays 6 dB down and 25 plays 22 dB down. 0 is still silent.
+// The numbers are starting values: nobody has measured the speaker.
+inline int ChipVolume(int volume) {
+    if (volume <= 0) {
+        return 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+    return 40 + (volume * 60 + 50) / 100;
+}
+
+// ---------- One button for talking and for the volume ----------
+// A board with no volume button uses BOOT for both. Held for kBootHoldMs it starts a question, and letting go sends
+// it. Let go sooner and the press was a click: one step of the volume. The cost is that a held question starts
+// kBootHoldMs after the button goes down, so the very first sound of a word spoken at once may be lost.
+constexpr int64_t kBootHoldMs = 300;
+class BootKey {
+public:
+    enum class Do { kNothing, kTalkStart, kTalkStop, kVolume };
+    // The button went down.
+    void Down(int64_t now_ms) {
+        down_ = true;
+        talking_ = false;
+        down_ms_ = now_ms;
+    }
+    // Call when kBootHoldMs has passed since Down, or more often. Says once when the hold begins.
+    Do Tick(int64_t now_ms) {
+        if (!down_ || talking_ || now_ms - down_ms_ < kBootHoldMs) {
+            return Do::kNothing;
+        }
+        talking_ = true;
+        return Do::kTalkStart;
+    }
+    // The button came up. A release with no Down before it (a press that only lit the screen) is nothing.
+    Do Up(int64_t now_ms) {
+        (void)now_ms;
+        if (!down_) {
+            return Do::kNothing;
+        }
+        down_ = false;
+        if (talking_) {
+            talking_ = false;
+            return Do::kTalkStop;
+        }
+        return Do::kVolume;  // let go before talking began, however late the timer was: a click
+    }
+    bool talking() const { return talking_; }
+
+private:
+    bool down_ = false, talking_ = false;
+    int64_t down_ms_ = 0;
+};
+
+// ---------- Which 1.8 board this is ----------
+// The Waveshare 1.8 was made twice with the same pins. The first has an SH8601 screen chip and an FT3168 touch chip
+// that answers at I2C address 0x38. The second has a CO5300 screen chip, whose 368 visible columns start at column
+// 16 of its memory, and a CST820 touch chip at 0x15. One build runs on both: at the start it asks which touch
+// address answers, as Waveshare's own code does, and that settles the screen chip too.
+constexpr uint8_t kTouchAddrFt3168 = 0x38, kTouchAddrCst820 = 0x15;
+struct Amoled18 {
+    enum class Rev { kNone, kV1, kV2 };
+    Rev rev = Rev::kNone;
+    int offset_x = 0;         // the panel's first visible column
+    const char* name = "no touch chip answered";
+};
+// answers_15, answers_38: whether a chip answered at each address. If both do (it should not happen), the newer
+// board wins, as in Waveshare's code, which asks 0x15 first.
+inline Amoled18 PickAmoled18(bool answers_15, bool answers_38) {
+    Amoled18 out;
+    if (answers_15) {
+        out.rev = Amoled18::Rev::kV2;
+        out.offset_x = 16;
+        out.name = "V2: CO5300 screen, CST820 touch at 0x15";
+    } else if (answers_38) {
+        out.rev = Amoled18::Rev::kV1;
+        out.name = "V1: SH8601 screen, FT3168 touch at 0x38";
+    }
+    return out;
+}
+
+// ---------- Story pictures on a screen that is not 480 x 480 ----------
+// The story scenes are drawn as shapes on a 480 x 480 canvas. On another screen the canvas is scaled by one number,
+// so circles stay round, and centered. A plain rectangle that reaches an edge of the canvas (the ground, the sea) is
+// stretched on to the edge of the screen, so no strip of sky shows under the ground. On a 480 x 480 screen every
+// shape comes back exactly as it went in.
+constexpr int kStoryCanvas = 480;
+struct StoryBox {
+    int x, y, w, h;
+    bool operator==(const StoryBox& o) const { return x == o.x && y == o.y && w == o.w && h == o.h; }
+};
+inline StoryBox FitStoryShape(StoryBox s, bool round, int screen_w, int screen_h) {
+    const int side = screen_w < screen_h ? screen_w : screen_h;  // the canvas becomes side x side
+    const int off_x = (screen_w - side) / 2, off_y = (screen_h - side) / 2;
+    auto scale = [side](int v) {  // rounds to nearest, also below zero
+        int n = v * side;
+        return n >= 0 ? (n + kStoryCanvas / 2) / kStoryCanvas : -((-n + kStoryCanvas / 2) / kStoryCanvas);
+    };
+    int x1 = off_x + scale(s.x), y1 = off_y + scale(s.y);
+    int x2 = off_x + scale(s.x + s.w), y2 = off_y + scale(s.y + s.h);
+    if (!round) {
+        if (s.x <= 0) x1 = x1 < 0 ? x1 : 0;
+        if (s.y <= 0) y1 = y1 < 0 ? y1 : 0;
+        if (s.x + s.w >= kStoryCanvas) x2 = x2 > screen_w ? x2 : screen_w;
+        if (s.y + s.h >= kStoryCanvas) y2 = y2 > screen_h ? y2 : screen_h;
+    } else {
+        // A circle must stay a circle: one size for both sides, never under 2.
+        int w = x2 - x1, h = y2 - y1;
+        if (s.w == s.h && w != h) {
+            int d = w < h ? w : h;
+            x2 = x1 + d;
+            y2 = y1 + d;
+        }
+    }
+    StoryBox out{x1, y1, x2 - x1, y2 - y1};
+    if (out.w < 2) out.w = 2;
+    if (out.h < 2) out.h = 2;
+    return out;
+}
 
 }  // namespace mini
 

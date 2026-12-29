@@ -3,7 +3,7 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
-#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
+#include "boards/waveshare/mini_common/mini_logic.h"
 #include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
@@ -414,7 +414,7 @@ void Application::ActivationTask() {
 }
 
 // What the screen says while new pictures arrive. The Mini Taco is a child's device, so it says it simply.
-#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+#if CONFIG_MINI_TACO
 static const char* const kAssetsTitle = "New look";
 static const char* const kAssetsMessage = "Getting Taco's new look";
 static const char* const kAssetsDone = "All done!";

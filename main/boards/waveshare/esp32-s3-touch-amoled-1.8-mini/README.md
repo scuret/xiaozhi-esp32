@@ -1,0 +1,74 @@
+# Mini Taco on the Waveshare ESP32-S3-Touch-AMOLED-1.8
+
+Status: builds, and the logic passes its checks on a computer. **Nothing here has run on a 1.8 board.**
+
+This folder is the Mini Taco for the 1.8 inch board (368 x 448). The stock xiaozhi boards for the same hardware are untouched, in `../esp32-s3-touch-amoled-1.8/` and `../esp32-s3-touch-amoled-1.8-v2/`. What the Mini does is in `../mini_common/`.
+
+Build it from the minitaco repo:
+
+```bash
+BOARD=1.8 ./firmware/build_mini.sh     # leaves out/mini-1.8/xiaozhi.bin and merged-binary.bin
+```
+
+The build calls itself `esp32-s3-touch-amoled-1.8` to the server. `config.json` here carries the name `esp32-s3-touch-amoled-1.8-mini` only so `scripts/build.py --list-boards` has no two boards with one name. `build_mini.sh` writes the real name.
+
+## One build for both boards
+
+Waveshare made two boards under this name. They use the same pins and differ in two chips.
+
+| | Screen chip | Touch chip | Touch address |
+|---|---|---|---|
+| First board | SH8601 | FT3168 | 0x38 |
+| V2 (what Waveshare ships now) | CO5300, picture starts at column 16 | CST820 | 0x15 |
+
+At the start the firmware resets both chips through the expander, waits 150 ms, and asks both addresses. 0x15 means V2 and 0x38 means the first board (`mini::PickAmoled18` in `mini_logic.h`). It logs `1.8 board found: V2 (CO5300 screen, CST820 touch)` or `1.8 board found: V1 (SH8601 screen, FT3168 touch)`. If neither answers, it logs an error, tries the V2 screen, and runs without touch. This is how Waveshare's own code tells them apart.
+
+## Pins and where each comes from
+
+"Waveshare code" means `waveshareteam/waveshare_boards` (v0.4.1) and the demos in `waveshareteam/ESP32-S3-Touch-AMOLED-1.8`. "Stock" means the two stock xiaozhi folders named above.
+
+| What | Pin | Source |
+|---|---|---|
+| I2C SDA, SCL | 15, 14 | Waveshare code, and stock |
+| Screen QSPI: CS, clock, D0 to D3 | 12, 11, 4, 5, 6, 7 | Waveshare code, and stock |
+| Screen reset | expander EXIO0 | Waveshare code and schematic |
+| Screen power enable | expander EXIO1 | Waveshare schematic |
+| Touch reset | expander EXIO2 | Waveshare code and schematic |
+| Touch signal | 21, on both boards | Waveshare code. Stock V2 says 13 with a reset on 39. Waveshare's files show 13 as the screen's TE line, so this build uses 21. |
+| Audio: MCLK, BCLK, WS, data out, data in | 16, 9, 45, 8, 10 | Waveshare code, and stock |
+| Amplifier enable | 46, high is on | Waveshare code, and stock |
+| BOOT button | 0 | Waveshare code, and stock |
+| PWR button | no pin. Read from the AXP2101 power chip at 0x34 | Same method as the 2.16. Expander EXIO4 also follows the key, and is not used. |
+| Memory card chip select | expander EXIO7, held high | Waveshare schematic. The Mini does not use the card. |
+| Expander (TCA9554) | I2C 0x20 | Waveshare code, and stock |
+| Motion chip (QMI8658) | I2C 0x6B | Waveshare code |
+| Clock chip (PCF85063) | I2C 0x51 | Waveshare code |
+| Codec (ES8311) | I2C 0x18 | Waveshare code, and stock |
+
+The two screen start-up lists are Waveshare's own. The expander reset timing (high 100 ms, low 300 ms, high) is the stock firmware's, and the 150 ms wait after it is Waveshare's.
+
+## What differs from the 2.16
+
+- **Sound.** One ES8311 codec and one microphone. There is no second microphone and no echo reference. The Mini build does not use echo cancelling on the device, and the pause detector is on the server, so nothing else changes. The taco's mouth follows the sound being played, as before.
+- **Volume.** The board has no volume button. A short click of BOOT steps the volume through the same five levels and shows the same bars. Holding BOOT still talks. Talking starts 300 ms after the press, once it is clear that it is a hold (`mini::BootKey`, `kBootHoldMs`). A BOOT click while the Mini is starting still opens Wi-Fi setup.
+- **PWR.** Read from the power chip only. A short press lights the screen, and a 2 second hold switches off. The server log says `button: pwr seen by the chip`.
+- **Waking the screen.** Either button lights a dark screen, and that press does nothing else.
+- **Power chip settings.** On the first board the firmware sets the rails and the charger as the stock firmware does (4.1 V, 400 mA). On V2 it writes nothing and leaves the chip as it powers on, which is what Waveshare's own code does. Stock xiaozhi V2 writes the same settings as the first board.
+- **Layout.** The taco's pictures are all 348 x 344 and sit in the middle, at 10 to 358 across and 52 to 396 down, so no angle or lean is clipped. The Wi-Fi screen's widths, keyboard, and "Use a phone" button are narrower (`mini_layout.h`). Story pictures are scaled by 368/480 and centered, with the ground and sky stretched to the screen's edges (`mini::FitStoryShape`). Cards, the alarm, and captions use the screen's own width and an inset of 36.
+
+## Unverified, in the order to check on a real board
+
+Watch the serial log from the first start.
+
+1. `1.8 board found: ...` names the right board. If it says no touch chip answered, the expander reset or the 150 ms wait is wrong.
+2. The screen shows the taco, centered, with nothing cut off or shifted sideways. A picture shifted 16 columns means the wrong board was picked or the offset is wrong.
+3. Touch lands where the finger is, in all four corners. If the log shows touch only once or never, look at pin 21.
+4. `Init AXP2101` passes and the battery level is sensible. On V2, check that it charges: the firmware leaves the charger at its power-on settings there.
+5. Sound plays, at a sensible loudness at each of the five levels. The scale was chosen for the 2.16's speaker. The codec class assumes a 5 V amplifier and this one runs from 3.3 V, so the levels may need tuning.
+6. The microphone hears: hold BOOT, speak, and let go. Check the 300 ms wait does not cut the first word.
+7. A short BOOT click steps the volume and shows the bars. It must not start listening.
+8. PWR: a short press lights a dark screen, and a 2 second hold says goodbye. The log line `button: pwr seen by the chip` should follow.
+9. Tilt the Mini left and right and watch the taco lean the same way. Then lay it face down. `MOTION_SCREEN_SIGN` (-1) and `MOTION_UP_AXIS` (1) in `mini_layout.h` come from Waveshare's rolling-ball demo and are the least certain numbers here.
+10. The corners: `DISPLAY_CORNER_INSET` (36) is a guess, because Waveshare does not publish the corner radius. Look at a card and the alarm for text cut by a corner.
+11. The Wi-Fi screen: every key is big enough to hit, and the password field shows the end of a long password.
+12. The alarm's clock chip keeps time over a restart, and an update over the air installs and restarts.

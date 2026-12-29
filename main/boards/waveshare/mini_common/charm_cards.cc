@@ -4,7 +4,7 @@
 
 #include <esp_log.h>
 
-#include "config.h"
+#include "mini_layout.h"
 
 #define TAG "CharmCards"
 

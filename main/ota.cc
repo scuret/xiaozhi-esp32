@@ -1,7 +1,7 @@
 #include "ota.h"
 #include "assets.h"
 #include "assets/lang_config.h"
-#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
+#include "boards/waveshare/mini_common/mini_logic.h"
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "settings.h"
@@ -90,7 +90,7 @@ Ota::~Ota() {
 }
 
 std::string Ota::GetCheckVersionUrl() {
-#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+#if CONFIG_MINI_TACO
     // Mini Taco: the server is fixed when the firmware is built. An address saved on the board (the stock phone
     // setup page could save one) is never used, so nothing typed into the board can point it at another server.
     return CONFIG_OTA_URL;
@@ -297,7 +297,7 @@ NetworkResult<> Ota::CheckVersion() {
         // Mini Taco: "name" is the offered build's own name, for the screen only. An older server sends none, and
         // the screen then shows the plain number. It plays no part in deciding whether to update.
         firmware_name_.clear();
-#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+#if CONFIG_MINI_TACO
         cJSON *name = cJSON_GetObjectItem(firmware, "name");
         if (cJSON_IsString(name) && mini::IsBuildName(name->valuestring)) {
             firmware_name_ = name->valuestring;
@@ -347,7 +347,7 @@ NetworkResult<> Ota::CheckVersion() {
 
 std::string Ota::CurrentBuildName() {
     auto app_desc = esp_app_get_description();
-#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+#if CONFIG_MINI_TACO
     return mini::BuildName(app_desc->version, app_desc->app_elf_sha256);
 #else
     return app_desc->version;

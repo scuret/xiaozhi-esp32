@@ -2,7 +2,7 @@
 
 #include <esp_log.h>
 
-#include "config.h"
+#include "mini_layout.h"
 #include "settings.h"
 
 #define TAG "MiniMotion"
@@ -28,7 +28,7 @@ void MiniMotion::Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hook
     found_ = true;
     Settings settings("charm");
     enabled_ = settings.GetBool("motion", true);
-    // Which way the chip sits is fixed by the board (config.h). Earlier firmware learned it from touches and kept
+    // Which way the chip sits is fixed by the board (its mini_layout.h). Earlier firmware learned it from touches and kept
     // what it learned in "m_screen" and "m_up". Those could be wrong, and are no longer read or written.
     saved_.screen = MOTION_SCREEN_SIGN;
     saved_.up = MOTION_UP_AXIS;

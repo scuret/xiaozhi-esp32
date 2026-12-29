@@ -430,8 +430,12 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_C6_TOUCH_AMOLED_2_16)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16)
     set(BOARD_DIR "waveshare/esp32-s3-touch-amoled-2.16")
-    # Claude Charm: the taco sprite pack rides in the assets partition
-    set(DEFAULT_ASSETS_EXTRA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/waveshare/esp32-s3-touch-amoled-2.16/charm_assets")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_30_4)
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_8_MINI)
+    # Mini Taco on the 1.8 board: one build for both the first board and V2.
+    set(BOARD_DIR "waveshare/esp32-s3-touch-amoled-1.8-mini")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
@@ -1010,6 +1014,16 @@ file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
+
+# Mini Taco: every Mini board shares the code in boards/waveshare/mini_common, and reads its own config.h and
+# mini_layout.h from its own folder. The taco sprite pack rides in the assets partition.
+if(CONFIG_MINI_TACO)
+    set(MINI_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/boards/waveshare/mini_common")
+    file(GLOB MINI_COMMON_SOURCES ${MINI_COMMON_DIR}/*.cc ${MINI_COMMON_DIR}/*.c)
+    list(APPEND SOURCES ${MINI_COMMON_SOURCES})
+    list(APPEND INCLUDE_DIRS ${MINI_COMMON_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR})
+    set(DEFAULT_ASSETS_EXTRA_FILES "${MINI_COMMON_DIR}/charm_assets")
+endif()
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)

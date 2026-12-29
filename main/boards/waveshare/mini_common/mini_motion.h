@@ -3,7 +3,7 @@
 // The thinking is in mini_logic.h, which is tested on a computer. If the chip does not answer, all of this is off
 // and nothing else is affected.
 // Status: builds. The chip's settings come from its datasheet. Which way it sits on the board comes from Waveshare's
-// demos for this board and is fixed in config.h (MOTION_SCREEN_SIGN, MOTION_UP_AXIS). The first firmware learned it
+// demos and is fixed in each board's mini_layout.h (MOTION_SCREEN_SIGN, MOTION_UP_AXIS). The first firmware learned it
 // from touches instead, and on the real board it learned the wrong axis. The fixed mounting has not yet been
 // confirmed on the board.
 #ifndef MINI_MOTION_H

@@ -1,0 +1,53 @@
+// Mini Taco on the Waveshare ESP32-S3-Touch-AMOLED-1.8: the pins. The first board and V2 use the same ones.
+// Each pin's source is in README.md. Nothing here has run on a real board.
+#ifndef _BOARD_CONFIG_H_
+#define _BOARD_CONFIG_H_
+
+#include <driver/gpio.h>
+
+#define AUDIO_INPUT_SAMPLE_RATE 24000
+#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+
+// One ES8311 codec with one analog microphone. There is no second chip and no echo reference.
+#define AUDIO_I2S_GPIO_MCLK GPIO_NUM_16
+#define AUDIO_I2S_GPIO_WS GPIO_NUM_45
+#define AUDIO_I2S_GPIO_BCLK GPIO_NUM_9
+#define AUDIO_I2S_GPIO_DIN GPIO_NUM_10
+#define AUDIO_I2S_GPIO_DOUT GPIO_NUM_8
+
+#define AUDIO_CODEC_PA_PIN GPIO_NUM_46
+#define AUDIO_CODEC_I2C_SDA_PIN GPIO_NUM_15
+#define AUDIO_CODEC_I2C_SCL_PIN GPIO_NUM_14
+#define AUDIO_CODEC_ES8311_ADDR ES8311_CODEC_DEFAULT_ADDR
+
+// The TCA9554 expander at 0x20. EXIO0 is the screen's reset, EXIO1 its power enable, EXIO2 the touch chip's reset,
+// EXIO4 follows the PWR key (high while pressed), and EXIO7 is the memory card's chip select.
+#define I2C_ADDRESS         ESP_IO_EXPANDER_I2C_TCA9554_ADDRESS_000
+#define BOOT_BUTTON_GPIO GPIO_NUM_0
+// PWR has no pin of its own. The power chip reports it (see MiniTacoBoard::KeyTick).
+
+#define EXAMPLE_PIN_NUM_LCD_CS GPIO_NUM_12
+#define EXAMPLE_PIN_NUM_LCD_PCLK GPIO_NUM_11
+#define EXAMPLE_PIN_NUM_LCD_DATA0 GPIO_NUM_4
+#define EXAMPLE_PIN_NUM_LCD_DATA1 GPIO_NUM_5
+#define EXAMPLE_PIN_NUM_LCD_DATA2 GPIO_NUM_6
+#define EXAMPLE_PIN_NUM_LCD_DATA3 GPIO_NUM_7
+// The screen's reset is on the expander, not on a pin.
+#define EXAMPLE_PIN_NUM_LCD_RST GPIO_NUM_NC
+// Both touch chips signal on pin 21, and both are reset through the expander.
+#define PIN_NUM_TOUCH_INT GPIO_NUM_21
+#define PIN_NUM_TOUCH_RST GPIO_NUM_NC
+
+#define DISPLAY_WIDTH 368
+#define DISPLAY_HEIGHT 448
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y false
+#define DISPLAY_SWAP_XY false
+
+// The first board's panel starts at column 0. V2's starts at column 16, which is set when the board is recognized.
+#define DISPLAY_OFFSET_X  0
+#define DISPLAY_OFFSET_Y  0
+
+#define DISPLAY_BACKLIGHT_PIN GPIO_NUM_NC
+#define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
+#endif // _BOARD_CONFIG_H_
