@@ -34,6 +34,8 @@
 #include "mini_alarm.h"
 #include "mini_game.h"
 #include "mini_portal.h"
+#include "mini_timer.h"
+#include "mini_mute.h"
 #include "mini_logic.h"
 #include "assets/lang_config.h"
 
@@ -170,6 +172,16 @@ public:
         if (emoji_box_ != nullptr) {
             taco_.Begin(emoji_box_, emoji_label_, emoji_image_);
         }
+        // Mini Taco: the visual timer's ring goes round the taco, and the "ears off" switch sits in the corner
+        // beside him. Both are made here, before the story, the cards, the Wi-Fi screen, and the games, so each
+        // of those covers them and a finger on one of those can never reach the switch.
+        {
+            MiniTimer::Hooks hooks = timer_hooks_;
+            hooks.taco_scale = [this](int scale) { taco_.SetScale(scale); };
+            hooks.happy = [this](bool on) { taco_.Flash("happy", on ? static_cast<uint32_t>(mini::kTimerChimeMs) : 0); };
+            timer_.Begin(this, hooks);
+        }
+        mute_.Begin(this, mute_hooks_);
         // Mini Taco: a tap on the Wi-Fi icon opens the Wi-Fi screen. The icon is small, so the whole corner counts.
         lv_obj_t* corner = lv_obj_create(lv_screen_active());
         lv_obj_remove_style_all(corner);
@@ -180,6 +192,8 @@ public:
                             LV_EVENT_CLICKED, this);
         // Mini Taco: a story picture covers the taco while a story is told. Made before the cards, so a card covers it.
         story_.Begin(this, on_story_choice_, on_story_tap_);
+        // The timer's small ring shows over a story picture, and under a card.
+        timer_.BuildSmall();
         // Mini Taco: approval cards and reminder cards cover the taco until they are answered.
         cards_.Begin(this, on_card_answer_);
         wifi_.Begin(this, wifi_hooks_);
@@ -424,6 +438,11 @@ public:
     // Set before SetupUI runs.
     void SetGameHooks(MiniGame::Hooks hooks) { game_hooks_ = std::move(hooks); }
     MiniStory& story() { return story_; }
+    MiniTimer& timer() { return timer_; }
+    MiniMute& mute() { return mute_; }
+    // Set before SetupUI runs. The display fills in the two hooks that change the taco.
+    void SetTimerHooks(MiniTimer::Hooks hooks) { timer_hooks_ = std::move(hooks); }
+    void SetMuteHooks(MiniMute::Hooks hooks) { mute_hooks_ = std::move(hooks); }
     // Set before SetupUI runs.
     void SetStoryHooks(MiniStory::ChoiceFn on_choice, std::function<void()> on_tap) {
         on_story_choice_ = std::move(on_choice);
@@ -607,6 +626,10 @@ private:
     MiniWifi wifi_;
     MiniWifi::Hooks wifi_hooks_;
     MiniStory story_;
+    MiniTimer timer_;
+    MiniTimer::Hooks timer_hooks_;
+    MiniMute mute_;
+    MiniMute::Hooks mute_hooks_;
     MiniStory::ChoiceFn on_story_choice_;
     std::function<void()> on_story_tap_;
     lv_obj_t* warm_ = nullptr;
@@ -773,6 +796,15 @@ protected:
     std::mutex game_mutex_;
     bool game_pending_ = false;      // guarded by game_mutex_
     mini::GameResult game_result_;   // guarded by game_mutex_
+    // Mini Taco: the visual timer. One ended timer the server has not been told about yet, kept the way a game's
+    // result is. The settings store also holds the id of a timer that is counting ("timer_run"), so one cut off
+    // by a restart is reported as interrupted at the next start.
+    std::mutex timer_mutex_;
+    bool timer_pending_ = false;      // guarded by timer_mutex_
+    mini::TimerResult timer_result_;  // guarded by timer_mutex_
+    // Mini Taco: "ears off". Kept in the settings store ("muted"). While set, nothing opens the microphone.
+    std::atomic<bool> muted_{false};
+    std::atomic<bool> mute_note_owed_{false};  // the switch was used and the server has not heard yet
     // Mini Taco: Find my Taco.
     std::atomic<bool> chirping_{false};
     std::atomic<int64_t> chirp_until_ms_{0};
@@ -869,6 +901,10 @@ protected:
         if (StopChirp()) {
             return true;  // Find my Taco was sounding: the press only stops it
         }
+        if (display_->timer().Dismiss()) {
+            MarkBusy();
+            return true;  // "Time's up!" was showing: the press only takes it away
+        }
         if (off_) {
             SwitchOn();
             return true;
@@ -920,6 +956,14 @@ protected:
         if (game.showing() && (alarm_.showing() || display_->cards().Showing() || display_->dark())) {
             game.Stop(mini::GameWhy::kInterrupted);
         }
+        // A timer gives way to the alarm and to a game. A card shows over it, and it goes on counting.
+        auto& timer = display_->timer();
+        if ((timer.running() || timer.done()) && (alarm_.showing() || game.showing())) {
+            timer.Cancel(mini::TimerWhy::kInterrupted);
+        }
+        // While Taco listens, talks, or shows a story picture, the timer is the small ring in the corner.
+        timer.SetTalking(state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+                         state == kDeviceStateConnecting || display_->story().Showing());
         // Away from home the network list can wait for hours, so waiting for Wi-Fi holds the screen only as long as
         // a card does.
         bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
@@ -929,9 +973,12 @@ protected:
         // a minute.
         // A game counts as use for as long as it has the screen, paused or not: it ends itself after three paused
         // minutes, and the screen dims a minute after that.
-        in.busy = alarm_.showing() || game.showing() || chirping_ || (state != kDeviceStateIdle && !waiting_for_wifi);
+        // A timer that is counting or chiming keeps the screen lit for as long as it runs.
+        in.busy = alarm_.showing() || game.showing() || chirping_ || timer.running() || timer.chiming() ||
+                  (state != kDeviceStateIdle && !waiting_for_wifi);
         // A card or the Wi-Fi screen stays at full brightness for five minutes, then dims like anything else.
-        in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi;
+        // So does "Time's up!" once its chime has stopped.
+        in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi || timer.done();
         if (lv_display_get_inactive_time(nullptr) < kScreenTickMs + 100) {
             OnScreenTouch();  // counts for nothing while the screen is dark
         }
@@ -967,6 +1014,13 @@ protected:
         auto& app = Application::GetInstance();
         DeviceState state = app.GetDeviceState();
         FlushGameResult(false);
+        FlushTimerResult(false);
+        FlushMuteNote(false);
+        if (display_->timer().running() || display_->timer().chiming()) {
+            // A timer goes on counting with Wi-Fi down and the line closed, and the stock timer must not switch the
+            // Mini off under it.
+            power_save_timer_->WakeUp();
+        }
         if (alarm_.showing() || off_) {
             // The Mini must not doze off under the wake-up light, and on the charger the stock timer must not try to
             // cut the power.
@@ -1286,6 +1340,118 @@ protected:
         });
     }
 
+    // ---- The visual timer ----
+    // Display lock held, either task. A timer ended: keep the result until the server has it.
+    void OnTimerEnded(const mini::TimerResult& result) {
+        {
+            std::lock_guard<std::mutex> lock(timer_mutex_);
+            timer_result_ = result;
+            timer_pending_ = true;
+        }
+        {
+            Settings settings("charm", true);
+            settings.SetString("timer_res", mini::PackTimerResult(result));
+            settings.EraseKey("timer_run");
+        }
+        MarkBusy();
+        FlushTimerResult(true);
+    }
+    // Any task. The same care as FlushGameResult: sent once, and never into a closed line.
+    void FlushTimerResult(bool open_line) {
+        {
+            std::lock_guard<std::mutex> lock(timer_mutex_);
+            if (!timer_pending_) {
+                return;
+            }
+        }
+        Application::GetInstance().Schedule([this, open_line]() {
+            auto& app = Application::GetInstance();
+            if (!app.LineOpen()) {
+                if (open_line) {
+                    app.StayConnected();
+                }
+                return;
+            }
+            mini::TimerResult result;
+            {
+                std::lock_guard<std::mutex> lock(timer_mutex_);
+                if (!timer_pending_) {
+                    return;
+                }
+                timer_pending_ = false;
+                result = timer_result_;
+            }
+            Settings("charm", true).EraseKey("timer_res");
+            cJSON* params = cJSON_CreateObject();
+            cJSON_AddStringToObject(params, "id", result.id.c_str());
+            cJSON_AddStringToObject(params, "state", mini::TimerStateName(result));
+            if (!result.done) {
+                cJSON_AddStringToObject(params, "why", mini::TimerWhyName(result.why));
+            }
+            SendNote("notifications/timer", params);
+        });
+    }
+
+    // ---- Ears off ----
+    // Any task. May the microphone open? Every way to start listening asks here first.
+    bool EarsOn() const { return mini::MicMayOpen(muted_, off_); }
+    // Any task. Someone tried to talk with the ears off: show why nothing happened.
+    void EarsOffNudge() {
+        if (muted_ && !off_) {
+            display_->mute().Nudge();
+        }
+    }
+    // Any task. Shuts or opens the ears. at_mini: the switch on the screen did it, so the server is told.
+    void SetMuted(bool muted, bool at_mini) {
+        bool changed = muted_.exchange(muted) != muted;
+        // The microphone first. This also ends a question that is being heard.
+        Application::GetInstance().SetMicMuted(muted);
+        if (muted) {
+            esp_timer_stop(hold_timer_);  // no more "the button is held" notes
+            display_->wifi().OnMuted();   // a spoken Wi-Fi password stops too
+        }
+        if (changed) {
+            Settings("charm", true).SetBool("muted", muted);
+            ESP_LOGI(TAG, "ears %s (%s)", muted ? "off" : "on", at_mini ? "the switch" : "the server");
+        }
+        display_->mute().Set(muted, changed && !off_);
+        if (!changed) {
+            return;
+        }
+        MarkBusy();
+        if (at_mini) {
+            Application::GetInstance().Schedule([]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.PlaySound(Lang::Sounds::OGG_POPUP);
+                }
+            });
+            mute_note_owed_ = true;
+            FlushMuteNote(true);
+        }
+    }
+    // Any task. Tells the server how the switch stands now, once the line is open.
+    void FlushMuteNote(bool open_line) {
+        if (!mute_note_owed_) {
+            return;
+        }
+        Application::GetInstance().Schedule([this, open_line]() {
+            auto& app = Application::GetInstance();
+            if (!app.LineOpen()) {
+                if (open_line) {
+                    app.StayConnected();
+                }
+                return;
+            }
+            if (!mute_note_owed_.exchange(false)) {
+                return;
+            }
+            cJSON* params = cJSON_CreateObject();
+            cJSON_AddBoolToObject(params, "muted", muted_.load());
+            SendNote("notifications/mute", params);
+        });
+    }
+
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.sclk_io_num = EXAMPLE_PIN_NUM_LCD_PCLK;
@@ -1302,6 +1468,10 @@ protected:
     // Main task or a button's task. The start of a held question.
     void StartHoldTalk() {
         auto& app = Application::GetInstance();
+        if (!EarsOn()) {
+            EarsOffNudge();  // ears off: the button does not open the microphone
+            return;
+        }
         MarkBusy();
         app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/hold\",\"params\":{}}");
         app.StartListening();
@@ -1346,7 +1516,10 @@ protected:
                 return;
             }
             if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
+                // Still looking for Wi-Fi: the press opens the Mini's own Wi-Fi screen. It used to start the
+                // phone setup page, which Mini builds no longer have.
+                boot_swallowed_ = true;
+                display_->wifi().Open("Pick a network", false);
                 return;
             }
             if (mini_layout::kHasVolumeButton) {
@@ -1448,6 +1621,8 @@ protected:
             } else if (app.GetDeviceState() == kDeviceStateListening) {
                 app.StopListening();
             }
+            // A timer ends here, before the power can go, so its result is kept for the server.
+            display_->timer().Cancel(mini::TimerWhy::kInterrupted);
             display_->SetChatMessage("system", "Goodbye!");
             vTaskDelay(pdMS_TO_TICKS(900));
             display_->SetChatMessage("system", "");
@@ -1464,6 +1639,7 @@ protected:
         off_ = true;
         StopChirp();
         display_->game().Stop(mini::GameWhy::kInterrupted);
+        display_->timer().Cancel(mini::TimerWhy::kInterrupted);
         Application::GetInstance().RestWhenIdle();
         ApplyScreen();
     }
@@ -1522,6 +1698,10 @@ protected:
         MarkBusy();
         switch (app.GetDeviceState()) {
             case kDeviceStateIdle:
+                if (!EarsOn()) {
+                    EarsOffNudge();  // ears off: a tap does not open the microphone
+                    break;
+                }
                 app.StartListening();
                 break;
             case kDeviceStateListening:
@@ -1645,11 +1825,12 @@ protected:
         display_->SetStoryHooks([this](const std::string& id, int choice) { OnStoryChoice(id, choice); }, [this]() { OnTacoTap(); });
         display_->SetWifiHooks({
             .busy = [this]() { MarkBusy(); },
-            .phone_setup = [this]() { EnterWifiConfigMode(); },
+            // Ears off: the Wi-Fi screen does not hear a password either.
+            .muted = [this]() { return !EarsOn(); },
             // Hearing a password needs the server, so the Mini must be idle and online.
             .listen_start = [this]() {
                 auto& app = Application::GetInstance();
-                if (app.GetDeviceState() != kDeviceStateIdle || !WifiManager::GetInstance().IsConnected()) {
+                if (!EarsOn() || app.GetDeviceState() != kDeviceStateIdle || !WifiManager::GetInstance().IsConnected()) {
                     return false;
                 }
                 MarkBusy();
@@ -1670,6 +1851,26 @@ protected:
             .other_wifi = [this](const std::string& ssid, bool show_list) { LeavePortalNetwork(ssid, show_list); },
         });
         display_->OnChirpTouch([this]() { StopChirp(); });
+        display_->SetTimerHooks({
+            .result = [this](const mini::TimerResult& result) { OnTimerEnded(result); },
+            // The chime plays at the volume in use, and never over Taco's voice.
+            .chime = []() {
+                Application::GetInstance().Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.PlaySound(Lang::Sounds::OGG_SUCCESS);
+                    }
+                });
+            },
+            .attention = [this]() { WakeScreen(); },
+            .busy = [this]() { MarkBusy(); },
+            .taco_scale = nullptr,  // the display fills these two in
+            .happy = nullptr,
+        });
+        display_->SetMuteHooks({
+            .flip = [this](bool muted) { SetMuted(muted, true); },
+            .busy = [this]() { MarkBusy(); },
+        });
         display_->SetGameHooks({
             .tilt = [this](float* right, float* down) { return motion_.Tilt(right, down); },
             .showing = [this](bool on) { motion_.SetGame(on); },
@@ -1714,8 +1915,7 @@ protected:
     // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
-        // Mini Taco: the stock tool that starts the phone hotspot page from a message is left out. The page is an
-        // open network, so it is started only by a person at the Mini (the Wi-Fi screen's "Use a phone").
+        // Mini Taco: there is no phone setup page in this build, and so no tool that starts one.
 
         // Mini Taco: the server's own tools. Claude is never given these; the Taco server calls them itself.
         mcp_server.AddTool("self.card.show",
@@ -1909,6 +2109,7 @@ protected:
                 }
                 StopChirp();
                 WakeScreen();
+                display_->timer().Cancel(mini::TimerWhy::kInterrupted);  // a game takes the screen from a timer
                 display_->game().Start(kind, properties["max_seconds"].value<int>(), properties["best"].value<int>());
                 return true;
             });
@@ -1928,6 +2129,49 @@ protected:
                     return std::unexpected(std::string("The Mini is switched off."));
                 }
                 StartChirp(properties["seconds"].value<int>());
+                return true;
+            });
+        // Mini Taco: the visual timer. The Mini draws it and counts it down by its own clock, so it goes on with
+        // Wi-Fi down. notifications/timer tells the server how each one ends, once.
+        mcp_server.AddTool("self.timer.show",
+            "Start a countdown on the screen now, in place of any that is running. At zero the Mini chimes and shows \"Time's up!\".",
+            PropertyList({Property("id", kPropertyTypeString),
+                          Property("seconds", kPropertyTypeInteger, mini::kTimerMinSeconds, mini::kTimerMaxSeconds),
+                          Property("label", kPropertyTypeString, std::string(""))}),
+            [this](const PropertyList& properties) -> ToolResult {
+                std::string id = properties["id"].value<std::string>();
+                mini::TimerBlock block;
+                block.bad_id = !mini::TimerIdOk(id);
+                block.off = off_;
+                {
+                    DisplayLockGuard lock(display_);
+                    block.alarm = alarm_.showing();
+                    block.game = display_->game().showing();
+                    block.wifi_open = display_->wifi().IsOpen();
+                }
+                if (const char* why = mini::WhyNoTimer(block)) {
+                    return std::unexpected(std::string(why));
+                }
+                StopChirp();
+                WakeScreen();
+                // A running timer is replaced, and its end is reported first (OnTimerEnded), which also clears the
+                // old "timer_run". So the new id is written after the start.
+                display_->timer().Start(id, properties["label"].value<std::string>(), properties["seconds"].value<int>());
+                Settings("charm", true).SetString("timer_run", id);
+                return true;
+            });
+        mcp_server.AddTool("self.timer.clear",
+            "End the countdown quietly, or take \"Time's up!\" away. True even when none runs.",
+            PropertyList(), [this](const PropertyList& properties) {
+                display_->timer().Cancel(mini::TimerWhy::kCleared);
+                return true;
+            });
+        // Mini Taco: "ears off". The same switch as the ear on the screen, for the admin page.
+        mcp_server.AddTool("self.mute.set",
+            "Shut or open the microphone. While muted the Mini never listens. Everything else works. Kept across restarts.",
+            PropertyList({Property("muted", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                SetMuted(properties["muted"].value<bool>(), false);
                 return true;
             });
         mcp_server.AddTool("self.taco.set_spicy",
@@ -1952,6 +2196,28 @@ protected:
                 game_result_ = owed;
                 game_pending_ = true;
             }
+            // So is a timer's end. A timer that was still counting when the Mini restarted or lost power is over:
+            // the server hears "cancelled", "interrupted". It is the newer of the two, so it is the one kept.
+            mini::TimerResult timer_owed;
+            std::string cut_off = settings.GetString("timer_run", "");
+            bool have_timer = mini::TimerOwedAtStart(settings.GetString("timer_res", ""), cut_off, &timer_owed);
+            if (!cut_off.empty()) {
+                if (have_timer) {
+                    settings.SetString("timer_res", mini::PackTimerResult(timer_owed));
+                }
+                settings.EraseKey("timer_run");
+            }
+            if (have_timer) {
+                std::lock_guard<std::mutex> lock(timer_mutex_);
+                timer_result_ = timer_owed;
+                timer_pending_ = true;
+            }
+            // Ears off survives a restart. The microphone is shut here, before anything can listen.
+            if (settings.GetBool("muted", false)) {
+                muted_ = true;
+                Application::GetInstance().SetMicMuted(true);
+                display_->mute().Set(true, false);
+            }
         }
         ESP_LOGI(TAG, "start number %d, after: %s", boots_, mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
@@ -1969,15 +2235,12 @@ public:
 
     // Mini Taco: with no saved network, or none of them near, the Wi-Fi screen opens. The station keeps looking
     // in the background and joins a network it knows the moment one appears, which closes the screen again.
-    // The stock firmware started the phone hotspot page here, which left a Mini away from home stuck on it.
+    // The stock firmware started the phone setup page here. Mini builds have no such page (CONFIG_MINI_TACO leaves
+    // it out of the program), so this always opens the Wi-Fi screen.
     bool OnNoKnownNetwork(bool have_saved) override {
         display_->wifi().Open(have_saved ? "No known Wi-Fi nearby" : "Pick a network", true);
         return true;
     }
-
-    // Mini Taco: the phone setup page is an open network, so it must not be able to point the Mini at another
-    // server. With the advanced settings left out, the page can only save a Wi-Fi network.
-    bool PortalAdvancedSettings() override { return false; }
 
     void SetNetworkEventCallback(NetworkEventCallback callback) override {
         WifiBoard::SetNetworkEventCallback([this, callback](NetworkEvent event, const std::string& data) {
@@ -2018,6 +2281,19 @@ public:
         }
         auto app_desc = esp_app_get_description();
         cJSON_AddStringToObject(root, "build", mini::BuildName(app_desc->version, app_desc->app_elf_sha256).c_str());
+        // Mini Taco: "ears off", and the visual timer while one counts down (null when none does).
+        cJSON_AddBoolToObject(root, "muted", muted_.load());
+        {
+            std::string timer_id;
+            int left_s = 0;
+            if (display_->timer().Status(&timer_id, &left_s)) {
+                cJSON* timer = cJSON_AddObjectToObject(root, "timer");
+                cJSON_AddStringToObject(timer, "id", timer_id.c_str());
+                cJSON_AddNumberToObject(timer, "left_s", left_s);
+            } else {
+                cJSON_AddNullToObject(root, "timer");
+            }
+        }
 
         cJSON* storage = cJSON_AddObjectToObject(root, "storage");
         cJSON_AddNumberToObject(storage, "flash", static_cast<double>(SystemInfo::GetFlashSize()));

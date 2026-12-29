@@ -23,6 +23,7 @@
 #define _WIFI_MANAGER_H_
 
 #include <string>
+#include "sdkconfig.h"
 #include "wifi_config_group.h"
 #include <memory>
 #include <functional>
@@ -96,12 +97,18 @@ public:
 
     // ==================== Config AP Mode ====================
     
+#if CONFIG_MINI_TACO
+    // Mini Taco: there is no config AP in a Mini build. The access point, its web server, and its pages are not
+    // compiled, and the functions that start them do not exist, so nothing can call them.
+    bool IsConfigMode() const { return false; }
+#else
     void StartConfigAp();  // Non-blocking, auto-stops station if active
     void StopConfigAp();   // Non-blocking
     
     bool IsConfigMode() const;
     std::string GetApSsid() const;
     std::string GetApWebUrl() const;
+#endif
 
     // ==================== Power ====================
     
@@ -124,7 +131,9 @@ private:
 
     WifiManagerConfig config_;
     std::unique_ptr<WifiStation> station_;
+#if !CONFIG_MINI_TACO
     std::unique_ptr<WifiConfigurationAp> config_ap_;
+#endif
 
     mutable std::mutex mutex_;
     bool initialized_ = false;

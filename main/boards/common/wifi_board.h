@@ -2,6 +2,7 @@
 #define WIFI_BOARD_H
 
 #include "board.h"
+#include "sdkconfig.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
@@ -26,14 +27,17 @@ protected:
      */
     void TryWifiConnect();
 
+#if !CONFIG_MINI_TACO
     /**
      * Enter WiFi configuration mode
      */
     void StartWifiConfigMode();
+#endif
 
     /**
      * Mini Taco: called when there is no saved network, or none of the saved ones was joined in time.
      * A board that returns true shows its own network list and keeps looking; the phone hotspot page is not started.
+     * A Mini Taco build has no phone hotspot page at all: the station keeps looking whatever this returns.
      * May run on the timer task.
      */
     virtual bool OnNoKnownNetwork(bool have_saved) { return false; }
@@ -64,10 +68,13 @@ public:
     virtual AudioCodec* GetAudioCodec() override { return nullptr; }
     virtual std::string GetDeviceStatusJson() override;
     
+#if !CONFIG_MINI_TACO
     /**
      * Enter WiFi configuration mode (thread-safe, can be called from any task)
+     * Mini Taco: not in a Mini build. A Mini sets up Wi-Fi on its own screen.
      */
     void EnterWifiConfigMode();
+#endif
     
     /**
      * Check if in WiFi config mode

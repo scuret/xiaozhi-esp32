@@ -45,10 +45,24 @@ constexpr int kWifiKeysW = 452;       // the keyboard, ten keys across
 constexpr int kWifiKeyGapX = 5;
 constexpr int kWifiKeyGapY = 6;
 constexpr int kWifiNameW = 280;       // a network's name in its row
-constexpr int kWifiPhoneGrow = 1;     // how wide "Use a phone" is next to "Close" (1: the same)
 
 // The wake-up alarm's Stop button.
 constexpr int kAlarmStopW = 300;
+
+// The visual timer (mini_timer.cc), on a screen 480 by 480. The taco's picture is 348 by 344, so he is drawn a
+// little smaller and the ring goes round him: 380 across with an 18 px band leaves 172 px from the middle to the
+// band, and he reaches 148. The ring's top is 50 px down, just under the status line. Its open ends are 374 px
+// down, and the time and the label sit below them.
+constexpr int kTimerRing = 380;       // the ring's outer width
+constexpr int kTimerRingWidth = 18;   // the band
+constexpr int kTimerTacoScale = 218;  // the taco inside the ring, in 256ths of his usual size
+constexpr int kTimerTextTop = 384;    // the top of the minutes and seconds; the label is one line below
+constexpr int kTimerLabelW = 260;     // the label, between the ear and the X
+constexpr int kTimerSmallX = 34;      // the small ring while he talks: under the left end of the status line
+constexpr int kTimerSmallY = 64;
+// The middle of a round corner button (the timer's X, and the ear that is the "ears off" switch), from the two
+// edges it sits beside. Far enough in to clear the screen's round corners.
+constexpr int kCornerButton = 58;
 
 }  // namespace mini_layout
 

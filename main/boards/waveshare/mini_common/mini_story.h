@@ -23,6 +23,8 @@ public:
               const std::string& b);
     // Any thread.
     void Clear();
+    // Display lock held. True while a picture covers the taco.
+    bool Showing() const { return panel_ != nullptr && !lv_obj_has_flag(panel_, LV_OBJ_FLAG_HIDDEN); }
 
 private:
     static constexpr size_t kMaxCaption = 30;

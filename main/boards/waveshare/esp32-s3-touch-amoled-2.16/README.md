@@ -45,3 +45,11 @@ Status: builds, and the logic passes its checks on a computer. Never run on the 
 
 - Games on this board: Salsa Snake's field is 12 by 12 cells of 32 px, and Taco Stack's tiles are 32 px. Tilt steers. In Taco Stack a tap on the field or a BOOT click turns the piece. The volume button still changes the volume during a game. The X or a 2 second PWR hold leaves.
 - The battery mark sits under the right end of the status bar.
+
+## Mini Taco: the visual timer, ears off, and no phone setup page
+
+Status: builds, and the rules pass their checks on a computer. Never run on the board. `../mini_common/README.md` has the full description.
+
+- The visual timer on this board: the ring is 380 px across with an 18 px band, and the taco inside it is 85 percent of his usual size (`kTimerTacoScale` 218). The time starts 384 px down with the label under it. The X is in the bottom right corner. While he talks the small ring sits at 34, 64.
+- Ears off: the ear is 64 px, in the bottom left corner, 58 px in from both edges. Hold it for one second. With the ears off, BOOT shows the crossed ear and opens nothing. The volume button works as before.
+- This build has no phone setup page. With no saved network the Mini opens its own Wi-Fi screen, and a BOOT click while it starts opens the same screen.

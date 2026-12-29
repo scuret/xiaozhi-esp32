@@ -63,7 +63,39 @@ Application::~Application() {
     vEventGroupDelete(event_group_);
 }
 
-bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
+bool Application::SetDeviceState(DeviceState state) {
+    // Mini Taco, ears off: whatever asked for it, the device does not go to listening. It rests instead.
+    if (state == kDeviceStateListening && mic_muted_.load()) {
+        ESP_LOGI(TAG, "ears off: not listening");
+        state = kDeviceStateIdle;
+    }
+    return state_machine_.TransitionTo(state);
+}
+
+void Application::SetMicMuted(bool muted) {
+    if (mic_muted_.exchange(muted) == muted) {
+        return;
+    }
+    // The microphone itself first, so it is shut before anything else is tidied.
+    audio_service_.BlockInput(muted);
+    if (!muted) {
+        return;
+    }
+    Schedule([this]() {
+        if (!mic_muted_.load()) {
+            return;
+        }
+        pending_listening_start_ = false;
+        while (audio_service_.PopPacketFromSendQueue())
+            ;  // sound already heard is not sent
+        if (GetDeviceState() == kDeviceStateListening) {
+            if (protocol_) {
+                protocol_->SendStopListening();
+            }
+            SetDeviceState(kDeviceStateIdle);
+        }
+    });
+}
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -265,6 +297,9 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (mic_muted_.load()) {
+                    continue;  // ears off: nothing heard is sent
+                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -946,6 +981,8 @@ void Application::HandleToggleChatEvent() {
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
         return;
+    } else if (mic_muted_.load()) {
+        return;  // ears off: nothing below may open the microphone
     } else if (state == kDeviceStateWifiConfiguring) {
         audio_service_.EnableAudioTesting(true);
         SetDeviceState(kDeviceStateAudioTesting);
@@ -1010,6 +1047,8 @@ void Application::HandleStartListeningEvent() {
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
         return;
+    } else if (mic_muted_.load()) {
+        return;  // ears off: nothing below may open the microphone
     } else if (state == kDeviceStateWifiConfiguring) {
         audio_service_.EnableAudioTesting(true);
         SetDeviceState(kDeviceStateAudioTesting);
@@ -1053,8 +1092,8 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (!protocol_) {
-        return;
+    if (!protocol_ || mic_muted_.load()) {
+        return;  // not ready, or ears off
     }
 
     auto state = GetDeviceState();
@@ -1503,8 +1542,8 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
-    if (!protocol_) {
-        return;
+    if (!protocol_ || mic_muted_.load()) {
+        return;  // not ready, or ears off
     }
 
     auto state = GetDeviceState();

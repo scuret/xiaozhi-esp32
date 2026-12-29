@@ -128,6 +128,13 @@ public:
     bool LineOpen() const { return protocol_ && protocol_->IsAudioChannelOpened(); }
     /** Mini Taco: close an idle line, so the device may dim and switch itself off on battery. */
     void RestWhenIdle();
+    /**
+     * Mini Taco: "ears off". While muted the device never listens: every way into the listening state ends in
+     * idle instead, a question being heard is ended, and the audio service keeps the microphone shut.
+     * Speaking, sounds, and everything else go on as before. Any task.
+     */
+    void SetMicMuted(bool muted);
+    bool MicMuted() const { return mic_muted_.load(); }
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -157,6 +164,8 @@ private:
     std::atomic<bool> stay_pending_{false};
     std::atomic<int64_t> stay_next_try_ms_{0};
     int64_t stay_backoff_ms_ = 0;
+    // Mini Taco: "ears off".
+    std::atomic<bool> mic_muted_{false};
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;

@@ -4,7 +4,9 @@
 
 #include "wifi_manager.h"
 #include "wifi_station.h"
+#if !CONFIG_MINI_TACO
 #include "wifi_configuration_ap.h"
+#endif
 
 #include <esp_log.h>
 #include <esp_wifi.h>
@@ -27,9 +29,11 @@ WifiManager::~WifiManager() {
     if (station_active_ && station_) {
         station_->Stop();
     }
+#if !CONFIG_MINI_TACO
     if (config_mode_active_ && config_ap_) {
         config_ap_->Stop();
     }
+#endif
     if (initialized_) {
         esp_wifi_deinit();
     }
@@ -94,7 +98,9 @@ bool WifiManager::Initialize(const WifiManagerConfig& config) {
     }
 
     station_ = std::make_unique<WifiStation>();
+#if !CONFIG_MINI_TACO
     config_ap_ = std::make_unique<WifiConfigurationAp>();
+#endif
 
     initialized_ = true;
     ESP_LOGI(TAG, "Initialized");
@@ -120,6 +126,7 @@ void WifiManager::StartStation() {
         return;
     }
 
+#if !CONFIG_MINI_TACO
     // Auto-stop config AP if active
     if (config_mode_active_) {
         ESP_LOGI(TAG, "Stopping config AP before starting station");
@@ -130,6 +137,7 @@ void WifiManager::StartStation() {
         NotifyEvent(WifiEvent::ConfigModeExit);
         lock.lock();
     }
+#endif
 
     ESP_LOGI(TAG, "Starting station");
 
@@ -250,6 +258,8 @@ std::string WifiManager::GetMacAddress() const {
 }
 
 // ==================== Config AP Mode ====================
+// Mini Taco: none of this is in a Mini build.
+#if !CONFIG_MINI_TACO
 
 void WifiManager::StartConfigAp() {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -327,6 +337,8 @@ std::string WifiManager::GetApWebUrl() const {
     if (!config_mode_active_ || !config_ap_) return "";
     return config_ap_->GetWebServerUrl();
 }
+
+#endif  // !CONFIG_MINI_TACO
 
 // ==================== Power ====================
 

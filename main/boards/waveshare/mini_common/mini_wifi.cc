@@ -143,12 +143,6 @@ void MiniWifi::Begin(Display* display, Hooks hooks) {
     lv_obj_t* close = Button(row, "Close", 0x555555);
     lv_obj_add_event_cb(close, [](lv_event_t* e) { static_cast<MiniWifi*>(lv_event_get_user_data(e))->DoClose(); },
                         LV_EVENT_CLICKED, this);
-    lv_obj_t* phone = Button(row, "Use a phone", 0x333333);
-    lv_obj_set_flex_grow(phone, mini_layout::kWifiPhoneGrow);
-    lv_obj_add_event_cb(phone, [](lv_event_t* e) {
-        auto self = static_cast<MiniWifi*>(lv_event_get_user_data(e));
-        self->ShowAsk(kAskPhone, "Set up Wi-Fi from a phone instead? The Mini makes its own Wi-Fi for the phone to join.", "Yes");
-    }, LV_EVENT_CLICKED, this);
 
     // ---- The keyboard ----
     keys_view_ = MakeView(panel_, mini_layout::kWifiKeysPad, mini_layout::kWifiKeysTop);
@@ -334,11 +328,16 @@ void MiniWifi::OnDictated(const std::string& text, const std::string& error) {
     inbox_.dictated_error = error.substr(0, 80);
 }
 
+void MiniWifi::OnMuted() {
+    std::lock_guard<std::mutex> lock(inbox_.mutex);
+    inbox_.muted = true;
+}
+
 // ---------- On the LVGL task, with the display lock held ----------
 
 void MiniWifi::Tick() {
     bool want_open, want_close, by_itself, have_scan, connected, failed, failed_chosen, dictate_ready, dictated;
-    bool have_prompt, end_prompt;
+    bool have_prompt, end_prompt, muted;
     Prompt prompt;
     PromptDone prompt_done;
     std::string note, connected_ssid, failed_ssid, dictated_text, dictated_error;
@@ -355,7 +354,8 @@ void MiniWifi::Tick() {
         dictate_ready = inbox_.dictate_ready; dictated = inbox_.dictated;
         dictated_text.swap(inbox_.dictated_text); dictated_error.swap(inbox_.dictated_error);
         inbox_.want_open = inbox_.want_close = inbox_.have_scan = inbox_.connected = inbox_.failed = false;
-        inbox_.dictate_ready = inbox_.dictated = false;
+        muted = inbox_.muted;
+        inbox_.dictate_ready = inbox_.dictated = inbox_.muted = false;
         have_prompt = inbox_.have_prompt; end_prompt = inbox_.end_prompt;
         if (have_prompt) {
             prompt = inbox_.prompt;
@@ -432,6 +432,12 @@ void MiniWifi::Tick() {
         } else {
             rows_stale_ = true;
         }
+    }
+    if (muted && dictate_ != kNoDictate) {
+        // Ears went off while a password was being heard. The board has already shut the microphone.
+        if (hooks_.listen_stop) hooks_.listen_stop();
+        EndDictate("Taco's ears are off");
+        dictate_ready = dictated = false;
     }
     if (dictate_ready && dictate_ == kDictateStarting) {
         dictate_ = kDictateListening;
@@ -872,11 +878,6 @@ void MiniWifi::OnAsk(bool yes) {
         list_note_ = "Forgot " + target_.ssid;
         return Show(kList);
     }
-    if (ask == kAskPhone) {
-        DoClose();
-        if (hooks_.phone_setup) hooks_.phone_setup();
-        return;
-    }
     if (ask == kAskOpen) {
         return Join(target_, "");
     }
@@ -886,6 +887,11 @@ void MiniWifi::OnAsk(bool yes) {
 void MiniWifi::OnMic() {
     if (hooks_.busy) hooks_.busy();
     if (dictate_ == kNoDictate) {
+        // Ears off: the microphone stays shut here too, and the screen says why.
+        if (hooks_.muted && hooks_.muted()) {
+            Hint("Taco's ears are off");
+            return;
+        }
         if (!hooks_.listen_start || !hooks_.listen_start()) {
             Hint("Go online to use this");
             return;

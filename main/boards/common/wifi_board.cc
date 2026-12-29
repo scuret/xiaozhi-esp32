@@ -1,5 +1,7 @@
 #include "wifi_board.h"
+#if !CONFIG_MINI_TACO
 #include "portal_settings.h"
+#endif
 
 #include "display.h"
 #include "application.h"
@@ -57,9 +59,11 @@ void WifiBoard::StartNetwork() {
     WifiManagerConfig config;
     config.ssid_prefix = "Xiaozhi";
     config.language = Lang::CODE;
+#if !CONFIG_MINI_TACO
     if (PortalAdvancedSettings()) {
         config.advanced_groups = MakeXiaozhiPortalSettings();
     }
+#endif
 
     // Set a DHCP hostname so the router shows a friendly name instead of "espressif".
     // Uses the same "<prefix>-<last 2 MAC bytes>" scheme as the config AP SSID.
@@ -112,12 +116,19 @@ void WifiBoard::TryWifiConnect() {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
         vTaskDelay(pdMS_TO_TICKS(1500));
+#if CONFIG_MINI_TACO
+        // Mini Taco: there is no phone setup page to fall back to. The Mini shows its own list, and the station
+        // runs so the list has something to scan with.
+        OnNoKnownNetwork(false);
+        WifiManager::GetInstance().StartStation();
+#else
         if (OnNoKnownNetwork(false)) {
             // The board shows its own list. The station runs so the list has something to scan with.
             WifiManager::GetInstance().StartStation();
             return;
         }
         StartWifiConfigMode();
+#endif
     }
 }
 
@@ -168,6 +179,11 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+#if CONFIG_MINI_TACO
+    // Mini Taco: there is no phone setup page to fall back to, whatever the board answers.
+    board->OnNoKnownNetwork(true);
+    ESP_LOGW(TAG, "WiFi connection timeout, the board shows its own list and the station keeps looking");
+#else
     if (board->OnNoKnownNetwork(true)) {
         ESP_LOGW(TAG, "WiFi connection timeout, the board shows its own list and the station keeps looking");
         return;
@@ -176,8 +192,12 @@ void WifiBoard::OnWifiConnectTimeout(void* arg) {
 
     WifiManager::GetInstance().StopStation();
     board->StartWifiConfigMode();
+#endif
 }
 
+// Mini Taco: the phone setup path (an open access point with a web page) is not in a Mini build. The two functions
+// that start it are not compiled, so nothing in a Mini build can reach it.
+#if !CONFIG_MINI_TACO
 void WifiBoard::StartWifiConfigMode() {
     in_config_mode_ = true;
     // Transition to wifi configuring state
@@ -244,6 +264,7 @@ void WifiBoard::EnterWifiConfigMode() {
 
     StartWifiConfigMode();
 }
+#endif  // !CONFIG_MINI_TACO
 
 bool WifiBoard::IsInWifiConfigMode() const {
     return WifiManager::GetInstance().IsConfigMode();

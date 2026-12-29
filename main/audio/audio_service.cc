@@ -193,6 +193,9 @@ void AudioService::Stop() {
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+    if (input_blocked_.load()) {
+        return false;  // ears off: this is the only place the microphone is opened, and it stays shut
+    }
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -256,6 +259,16 @@ void AudioService::AudioInputTask() {
                 codec_->EnableInput(false);
             }
             break;
+        }
+
+        if (input_blocked_.load()) {
+            // Mini Taco, ears off: shut the microphone if it is open, and read nothing until the ears are on again.
+            xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
+            if (codec_->input_enabled()) {
+                codec_->EnableInput(false);
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
         }
 
         if (bits & AS_EVENT_AUDIO_INPUT_STOP_REQUEST) {
@@ -668,6 +681,10 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
 
 void AudioService::EnableWakeWordDetection(bool enable) {
     ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
+    if (enable && input_blocked_.load()) {
+        xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+        return;  // ears off
+    }
     if (enable) {
         if (!InitializeAudioEngine()) {
             xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
@@ -717,6 +734,10 @@ void AudioService::ReleaseWakeWordResources() {
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
 
+    if (enable && input_blocked_.load()) {
+        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        return;  // ears off
+    }
     if (enable) {
         if (!InitializeAudioEngine()) {
             return;
@@ -741,6 +762,9 @@ void AudioService::EnableVoiceProcessing(bool enable) {
 
 void AudioService::EnableAudioTesting(bool enable) {
     ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
+    if (enable && input_blocked_.load()) {
+        return;  // ears off
+    }
     if (enable) {
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
     } else {
@@ -753,6 +777,17 @@ void AudioService::EnableAudioTesting(bool enable) {
             playback_drained_notified_ = false;
         }
         audio_queue_cv_.notify_all();
+    }
+}
+
+void AudioService::BlockInput(bool block) {
+    ESP_LOGI(TAG, "microphone %s", block ? "blocked (ears off)" : "allowed again");
+    input_blocked_.store(block);
+    if (block) {
+        // Nothing may keep asking for sound, and the input task is woken so it shuts the microphone now.
+        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
+                                               AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
     }
 }
 

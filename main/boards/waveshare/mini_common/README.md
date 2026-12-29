@@ -12,8 +12,8 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 ## What is here
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
-- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all three on a computer (352 checks).
+- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_i2c.h`: the parts.
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all four on a computer (415 checks).
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
 ## What a board's folder holds
@@ -64,6 +64,56 @@ The server starts and stops them (`self.game.start`, `self.game.stop`) and hears
 ### Find my Taco
 
 `self.find.chirp {seconds}` lights the screen fully, shows a happy face, and plays a chime every 1.5 seconds until the time is up, a touch, or a button. It works on a dim or dark screen. On an "off" Mini it returns an error. The chime plays at the volume the server last set.
+
+## The visual timer, ears off, and no phone setup page (2026-12-29)
+
+Status: builds for both boards, and the rules pass their checks on a computer. None of it has run on a board.
+
+### The visual timer
+
+`self.timer.show {id, seconds, label}` starts one countdown of 5 seconds to an hour, in place of any that is running. `self.timer.clear {}` ends it quietly. The Mini draws the timer itself and counts by its own clock (the time since it started, never the time of day), so the timer goes on with Wi-Fi down. The rules are in `mini_timer_logic.h`, and `mini_timer.cc` draws them.
+
+- **How it looks.** A thick ring round a smaller taco, open at the bottom like a horseshoe. The lit part of the ring is the time left. It empties clockwise and turns from lettuce green (the first half) to the shell's gold (one fifth left) to tomato red (zero), so a child who cannot read numbers can still tell. The minutes and seconds sit in the ring's opening, with the label under them. A long label scrolls.
+- **While Taco listens, talks, or shows a story picture** he is his usual size, and the timer is a small ring with the time inside it, under the left end of the status line.
+- **At zero** a gold "Time's up!" banner with the label shows over everything, the ring beats between gold and tomato, he makes his happy face, and a chime plays every 2.5 seconds for 20 seconds at the volume in use. The chime waits while he is talking. The banner stays until a tap anywhere or any side button, and that tap or press does nothing else.
+- **Stopping it by hand** takes two taps on the small X in the bottom right corner. The first turns the X tomato red and shows "Tap X again to stop" for 3 seconds. One stray tap never stops a timer.
+- **What the server hears.** `notifications/timer {id, state, why}`, once for each timer: `done` at zero, or `cancelled` with `tap` (the X), `replaced` (a new timer), `cleared` (the tool), or `interrupted`. One result is kept, in the settings store too (`timer_res`), and sent when the line next opens. The id of a timer that is counting is also kept (`timer_run`), so one cut off by a restart or by losing power is reported as `interrupted` at the next start.
+- **With everything else.** Talking works while it runs. The screen does not dim or sleep and the Mini does not switch itself off while a timer counts or chimes. A card shows over it and it goes on counting. The wake-up alarm, a game starting, holding PWR, and "off" end it with `interrupted`. It will not start while the alarm shows, a game runs, the Wi-Fi screen is open, or the Mini is "off": the tool returns the reason as an error. Opening the Wi-Fi screen during a timer covers it, and "Time's up!" still shows over the Wi-Fi screen.
+- **Status.** `self.get_device_status` carries `timer`: `{id, left_s}` while one counts, and `null` otherwise.
+- **What is not known.** The smaller taco is scaled by LVGL at every frame, and nobody has seen how fast that is on the board. `kTimerTacoScale` in a board's `mini_layout.h` sets his size: 256 draws him at his usual size with no scaling, and the ring then needs to be wider than he is. A notice from the device itself, such as the pairing code, shows at the bottom of the screen and would sit under the timer's time and label.
+
+### Ears off
+
+A switch that shuts the microphone. It is a small ear in the bottom left corner of the taco's own screen.
+
+- **The gesture.** Hold a finger on the ear for one second. A white ring fills round the ear while the finger is down, and at one second the switch flips, a sound plays, and a large ear shows in the middle of the screen with "Ears off" or "Ears on". Letting go early, a tap, a brush, or a finger that slides off does nothing. The same hold switches the ears on again.
+- **Why this gesture.** A tap would be too easy to hit by accident beside a taco that is tapped all day. A tap with a "sure?" question needs reading. A side button is not free on the 1.8. A one second hold on a fixed spot works on both boards, a small child can do it, and the story, the cards, the Wi-Fi screen, and the games all cover the ear, so it can only be reached from the taco's own screen.
+- **Ears off.** The ear is a tomato red disc with a white ear and a line through it, and it stays that way beside the taco. Every try to talk (a tap on the taco, a BOOT hold) shows the large crossed ear again, so the child sees why nothing happened. All of it is drawn from arcs and lines. There are no new pictures.
+- **What still works.** Cards, Taco says, stories, the alarm, timers, games, the volume, and Find my Taco. A tap still stops him talking.
+- **Kept.** In the settings store (`muted`), and applied at the start before anything can listen.
+- **The server.** `self.mute.set {muted}` is the same switch. `self.get_device_status` carries `muted`. `notifications/mute {muted}` is sent when the switch on the screen changes it, and waits for the line to open if it is closed. A change made by the tool is not sent back.
+
+Every way the microphone could open, and what closes it:
+
+1. A tap on the taco, and a tap on a story picture (`OnTacoTap`): asks `EarsOn()` first.
+2. Holding BOOT (`StartHoldTalk`, at once on the 2.16 and after 300 ms on the 1.8): asks `EarsOn()` first, and sends no "held" notes.
+3. "Say it" for a Wi-Fi password (`mini_wifi.cc`, `OnMic`, and the board's `listen_start`): both ask first, and a password being spoken when the ears go off is stopped.
+4. `Application::StartListening` and `ToggleChatState` (`HandleStartListeningEvent`, `HandleToggleChatEvent`): return early.
+5. Listening again after Taco finishes talking (the `tts` `stop` message in `application.cc`): `Application::SetDeviceState` turns every request for the listening state into idle.
+6. The wake word (`HandleWakeWordDetectedEvent`, `WakeWordInvoke`): return early. The Mini build has no wake word in any case.
+7. The microphone test in the old Wi-Fi setup state: that state can no longer be reached, and it returns early as well.
+8. Underneath all of them, `AudioService::BlockInput`: the one line in the firmware that opens the microphone (`ReadAudioData`) refuses, the three switches that ask for sound (`EnableVoiceProcessing`, `EnableWakeWordDetection`, `EnableAudioTesting`) refuse, and the input task shuts a microphone that is open. Sound already heard is not sent.
+
+`Application::SetMicMuted` sets 4 to 8. A question being heard when the ears go off is ended.
+
+### No phone setup page
+
+The base firmware's Wi-Fi setup by phone (an open network named `Xiaozhi-...` with a web page) is not in a Mini build. `CONFIG_MINI_TACO` leaves it out, and every other board keeps it.
+
+- Left out of the program: `wifi_configuration_ap.cc`, `dns_server.cc`, `wifi_config_group.cc`, and the three web pages in `components/78__esp-wifi-connect`, `WifiManager::StartConfigAp` and the three functions beside it, `WifiBoard::StartWifiConfigMode` and `EnterWifiConfigMode`, and `boards/common/portal_settings.cc`. With them gone the linker also drops the web server (`esp_http_server`).
+- `USE_HOTSPOT_WIFI_PROVISIONING` and `USE_ESP_BLUFI_WIFI_PROVISIONING` cannot be switched on in a Mini build.
+- With no saved network, and when no saved network answers, the Mini opens its own Wi-Fi screen and keeps looking. A BOOT click while it starts opens the same screen. The "Use a phone" button is gone.
+- Checked in the linked program with `nm`: no `WifiConfigurationAp`, `DnsServer`, `httpd_`, `StartConfigAp`, `EnterWifiConfigMode`, or `esp_netif_create_default_wifi_ap`.
 
 ## Wi-Fi networks with a sign-in page (2026-12-29)
 

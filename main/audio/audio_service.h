@@ -139,6 +139,10 @@ public:
     void ReleaseWakeWordResources();
     void EnableVoiceProcessing(bool enable);
     void EnableAudioTesting(bool enable);
+    // Mini Taco: "ears off". While blocked the microphone is never opened: nothing that listens can be switched
+    // on, an open microphone is shut, and no sound is read. Any task. Sound out is not affected.
+    void BlockInput(bool block);
+    bool input_blocked() const { return input_blocked_.load(); }
     void EnableDeviceAec(bool enable);
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
@@ -208,6 +212,8 @@ private:
 #endif
     std::atomic<bool> service_stopped_{true};
     std::atomic<bool> audio_input_need_warmup_{false};
+    // Mini Taco: "ears off". While set, nothing here opens the microphone.
+    std::atomic<bool> input_blocked_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

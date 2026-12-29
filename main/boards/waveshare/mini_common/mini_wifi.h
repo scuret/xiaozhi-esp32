@@ -29,7 +29,7 @@ class MiniWifi {
 public:
     struct Hooks {
         std::function<void()> busy;           // someone is using the screen: keep it lit
-        std::function<void()> phone_setup;    // start the phone hotspot page instead
+        std::function<bool()> muted;          // ears off: the microphone must not open, so no spoken password
         std::function<bool()> listen_start;   // start listening for a spoken password; false when the Mini cannot
         std::function<void()> listen_stop;
     };
@@ -50,6 +50,8 @@ public:
     void OnConnectFailed(const std::string& ssid, int reason, bool chosen);
     void OnDictateReady();
     void OnDictated(const std::string& text, const std::string& error);
+    // Any task. Ears went off: a spoken password that was being heard ends now.
+    void OnMuted();
 
     // A question, a message, or a box to type in, shown on this screen for another part of the Mini: the helper
     // for Wi-Fi sign-in pages (mini_portal). It uses this screen's keyboard and buttons, so it fits both boards.
@@ -70,7 +72,7 @@ public:
 
 private:
     enum View { kList, kKeys, kJoining, kAsk, kPrompt, kPromptKeys };
-    enum Ask { kAskNone, kAskForget, kAskOpen, kAskPhone };
+    enum Ask { kAskNone, kAskForget, kAskOpen };
     enum Page { kLower, kUpper, kNumbers, kSymbols };
     enum Dictate { kNoDictate, kDictateStarting, kDictateListening, kDictateWaiting };
     struct Row {
@@ -90,7 +92,7 @@ private:
         bool failed = false, failed_chosen = false;
         std::string failed_ssid;
         int failed_reason = 0;
-        bool dictate_ready = false, dictated = false;
+        bool dictate_ready = false, dictated = false, muted = false;
         std::string dictated_text, dictated_error;
         bool have_prompt = false, end_prompt = false;
         Prompt prompt;

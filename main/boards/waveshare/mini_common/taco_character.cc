@@ -100,6 +100,16 @@ void TacoCharacter::Lean(int deg) {
     taco_head_lean(&head_, deg * 1000, lv_tick_get());
 }
 
+void TacoCharacter::SetScale(int scale) {
+    scale = scale < 96 ? 96 : scale > 256 ? 256 : scale;
+    if (scale == scale_ || image_ == nullptr) {
+        return;
+    }
+    scale_ = scale;
+    lv_image_set_scale(image_, static_cast<uint32_t>(scale));  // about his middle, which is where LVGL turns an image
+    lv_obj_invalidate(image_);
+}
+
 void TacoCharacter::Fail(const char* why, int code) {
     ESP_LOGE(TAG, "%s (%d). Showing the stock emoji instead.", why, code);
     failed_ = true;
@@ -233,6 +243,10 @@ void TacoCharacter::Tick() {
     for (unsigned y = dirty.y; y < static_cast<unsigned>(dirty.y) + dirty.h; y++) {
         taco_rect_t row = {dirty.x, static_cast<uint16_t>(y), dirty.w, 1};
         taco_view_rgb565(&view_, row, hot_, 0, pixels_ + static_cast<size_t>(y) * pack_->w + dirty.x);
+    }
+    if (scale_ != 256) {
+        lv_obj_invalidate(image_);  // drawn smaller, the changed patch is not where it is at full size
+        return;
     }
     lv_area_t at;
     lv_obj_get_coords(image_, &at);

@@ -39,6 +39,9 @@ public:
     void SetPaused(bool on) { paused_ = on; }
     // LVGL task only. The Mini is tilted this many degrees to the right: he leans that way, and eases back.
     void Lean(int deg);
+    // Display lock held. His size in 256ths of his usual size (256). The visual timer makes him smaller, so its
+    // ring fits round him. A smaller taco is redrawn whole at every change, which costs more than his usual size.
+    void SetScale(int scale);
 
     // Set before Begin. Called on the LVGL task when he is tapped: a short touch that does not move.
     void OnTap(std::function<void()> on_tap) { on_tap_ = std::move(on_tap); }
@@ -74,6 +77,7 @@ private:
     int press_far_ = 0;
     int shown_ = -1;
     int hot_ = -1;
+    int scale_ = 256;
     uint32_t mood_start_ = 0;
     uint32_t last_try_ = 0;
 

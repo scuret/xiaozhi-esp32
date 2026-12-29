@@ -1023,6 +1023,8 @@ if(CONFIG_MINI_TACO)
     list(APPEND SOURCES ${MINI_COMMON_SOURCES})
     list(APPEND INCLUDE_DIRS ${MINI_COMMON_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR})
     set(DEFAULT_ASSETS_EXTRA_FILES "${MINI_COMMON_DIR}/charm_assets")
+    # The phone setup page is not in a Mini build, so neither are the settings it offered.
+    list(REMOVE_ITEM SOURCES "boards/common/portal_settings.cc")
 endif()
 
 # Select one audio engine for each chip family
