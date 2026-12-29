@@ -13,3 +13,22 @@ In the smaller form, the 2.16-inch capacitive HD AMOLED screen, highly integrate
 | <img style="width: 150px; height: auto; display: block; margin: 0 auto;" src= "https://www.waveshare.com/media/catalog/product/cache/1/image/560x560/9df78eab33525d08d6e5fb8d27136e95/e/s/esp32-s3-touch-amoled-2.16-3.jpg"> |
 | <img style="width: 150px; height: auto; display: block; margin: 0 auto;" src= "https://www.waveshare.com/media/catalog/product/cache/1/image/560x560/9df78eab33525d08d6e5fb8d27136e95/e/s/esp32-s3-touch-amoled-2.16-4.jpg"> |
 
+
+## Mini Taco: updates over the air
+
+Status: builds, and the logic passes its checks on a computer. Never run on the board.
+
+- The program updates as the base firmware does: the board asks the server's `/ota/` address at start-up and installs what `firmware` names.
+- The pictures (the `assets` partition: font, stock faces, and the character's pack) update the same way. Every request to `/ota/` carries `Assets-Version: <stored length>-<crc32 as 8 hex digits>`, or `none` when the partition holds no valid image. When the answer carries `"assets": {"version", "url"}` and the version differs, the board saves the offer, restarts, downloads the image before anything uses the old one, compares the fingerprint of what it wrote with `version`, and restarts.
+- Both downloads end when nothing arrives for 20 seconds, when they pass 10 minutes, or when after a minute the pace cannot finish in time.
+- A picture download that fails part way leaves no valid image. The board still runs, with the built-in font and faces, reports `none`, and is offered the image again at the next start. It tries once for each start.
+- The decision, the fingerprint, and the time limits are in `mini_logic.h`. The rest is in `main/assets.cc`, `main/ota.cc`, and `main/application.cc`.
+
+## Mini Taco: screen, version, storage, and the motion chip
+
+Status: builds, and the logic passes its checks on a computer. Never run on the board.
+
+- The screen dims after one quiet minute and goes dark after thirty minutes without use (`mini::ScreenSleep` in `mini_logic.h`). A touch on a dim screen only brightens it. A side button on a dim screen brightens it and does its job. A dark screen is lit only by a side button, and that press does nothing else.
+- The screen shows the build's own name, such as `2.6.0+facaa21` (`mini::BuildName`): the version, a plus, and the first seven hex digits of the program's ELF SHA-256. At an update the name comes from `firmware.name` in the server's answer, when it is there. The plain `firmware.version` is still what is compared.
+- `self.get_device_status` also carries `build` and `storage`: flash size, partition sizes, the program's length in its slot, the picture image's length, the settings store's entries, and free memory.
+- `MOTION_SCREEN_SIGN` and `MOTION_UP_AXIS` in `config.h` say how the motion chip sits on this board. It is no longer learned from touches.

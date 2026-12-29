@@ -3,6 +3,7 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
+#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
 #include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
@@ -377,7 +378,7 @@ void Application::HandleActivationDoneEvent() {
     }
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
-        std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
+        std::string message = std::string(Lang::Strings::VERSION) + Ota::CurrentBuildName();
         display->ShowNotification(message.c_str());
         display->SetChatMessage("system", "");
     }
@@ -412,6 +413,28 @@ void Application::ActivationTask() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
 }
 
+// What the screen says while new pictures arrive. The Mini Taco is a child's device, so it says it simply.
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+static const char* const kAssetsTitle = "New look";
+static const char* const kAssetsMessage = "Getting Taco's new look";
+static const char* const kAssetsDone = "All done!";
+static const char* const kAssetsFailed = "That did not work. Taco will try again next time.";
+#else
+static const char* const kAssetsTitle = Lang::Strings::LOADING_ASSETS;
+static const char* const kAssetsMessage = Lang::Strings::PLEASE_WAIT;
+static const char* const kAssetsDone = Lang::Strings::PLEASE_WAIT;
+static const char* const kAssetsFailed = Lang::Strings::DOWNLOAD_ASSETS_FAILED;
+#endif
+
+// Pictures over the air, the Mini's side. The pictures, fonts, and stock faces are one image in the assets
+// partition, with no second copy. So a new image is written at the very start of a boot, before anything points
+// into the old one:
+//   1. CheckNewVersion() hears the server's offer, TakeAssetsOffer() saves it and restarts.
+//   2. The next start skips loading the old image, and this function downloads the new one once the network is up,
+//      checks the fingerprint of what it wrote, and restarts again.
+// A download that fails leaves either the old image whole or no valid image at all. With none, the Mini still
+// starts, connects, and talks, with its built-in font and faces, tells the server "Assets-Version: none", and is
+// offered the image again at the next start. It tries once for each start, never in a loop.
 void Application::CheckAssetsVersion() {
     // Only allow CheckAssetsVersion to be called once
     if (assets_version_checked_) {
@@ -423,32 +446,47 @@ void Application::CheckAssetsVersion() {
     auto display = board.GetDisplay();
     auto& assets = Assets::GetInstance();
 
-    if (!assets.partition_valid()) {
+    if (!assets.has_partition()) {
         ESP_LOGW(TAG, "Assets partition is disabled for board %s", BOARD_NAME);
         return;
     }
 
-    Settings settings("assets", true);
-    // Check if there is a new assets need to be downloaded
-    std::string download_url = settings.GetString("download_url");
+    // Check if there is a new assets need to be downloaded. The request is forgotten before it is acted on, so a
+    // failed download or a power cut cannot make the Mini try again by itself at every start.
+    std::string download_url;
+    std::string expected;
+    {
+        Settings settings("assets", true);
+        download_url = settings.GetString("download_url");
+        expected = settings.GetString("expect");
+        if (!download_url.empty()) {
+            settings.EraseKey("download_url");
+        }
+        if (!expected.empty()) {
+            settings.EraseKey("expect");
+        }
+    }
+    if (!download_url.empty() && !mini::AssetsUrlAllowed(download_url, CONFIG_OTA_URL)) {
+        ESP_LOGE(TAG, "Refusing an assets address that is not https");
+        download_url.clear();
+    }
 
     if (!download_url.empty()) {
-        settings.EraseKey("download_url");
-
-        char message[256];
-        snprintf(message, sizeof(message), Lang::Strings::FOUND_NEW_ASSETS, download_url.c_str());
-        Alert(Lang::Strings::LOADING_ASSETS, message, "cloud_download", Lang::Sounds::OGG_UPGRADE);
+        assets_download_tried_ = true;
+        ESP_LOGI(TAG, "Fetching assets %s", expected.empty() ? "(no fingerprint named)" : expected.c_str());
+        Alert(kAssetsTitle, kAssetsMessage, "cloud_download", Lang::Sounds::OGG_UPGRADE);
 
         // Wait for the audio service to be idle for 3 seconds
         vTaskDelay(pdMS_TO_TICKS(3000));
         SetDeviceState(kDeviceStateUpgrading);
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-        display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
+        display->SetChatMessage("system", kAssetsMessage);
 
         bool success =
             assets.Download(download_url, [this, display](int progress, size_t speed) -> void {
-                char buffer[32];
-                snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);
+                char buffer[48];
+                snprintf(buffer, sizeof(buffer), "%s %d%%", kAssetsMessage, progress);
+                (void)speed;
                 Schedule([display, message = std::string(buffer)]() {
                     display->SetChatMessage("system", message.c_str());
                 });
@@ -457,13 +495,42 @@ void Application::CheckAssetsVersion() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         vTaskDelay(pdMS_TO_TICKS(1000));
 
-        if (!success) {
-            Alert(Lang::Strings::ERROR, Lang::Strings::DOWNLOAD_ASSETS_FAILED, "cancel",
-                  Lang::Sounds::OGG_EXCLAMATION);
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            SetDeviceState(kDeviceStateActivating);
-            return;
+        if (success) {
+            // Check what was written, read back from the flash, against what the server named.
+            std::string have = assets.Fingerprint();
+            switch (mini::JudgeAssets(have, expected)) {
+                case mini::AssetsAfter::kRestart:
+                    ESP_LOGI(TAG, "Assets %s written and checked, restarting", have.c_str());
+                    display->SetChatMessage("system", kAssetsDone);
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    Reboot();
+                    return;
+                case mini::AssetsAfter::kKeep:
+                    // A whole image, but not the one named. Nothing points into the partition yet, so it is
+                    // safe to use from here. The server sees its fingerprint at the next start and offers again.
+                    ESP_LOGE(TAG, "Assets written are %s, but the server named %s. Using them for now.",
+                             have.c_str(), expected.c_str());
+                    break;
+                case mini::AssetsAfter::kBad:
+                    success = false;
+                    break;
+            }
         }
+        if (!success) {
+            ESP_LOGE(TAG, "Assets download failed. The partition holds %s.",
+                     assets.partition_valid() ? "the old image, untouched" : "no valid image");
+            Alert(Lang::Strings::ERROR, kAssetsFailed, "cancel", Lang::Sounds::OGG_EXCLAMATION);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+        SetDeviceState(kDeviceStateActivating);
+    }
+
+    if (!assets.partition_valid()) {
+        // No pictures: the built-in font and the built-in faces carry on, and everything else works.
+        ESP_LOGW(TAG, "The assets partition holds no valid image. Running with the built-in font and faces.");
+        display->SetChatMessage("system", "");
+        display->SetEmotion("neutral");
+        return;
     }
 
     // Apply assets
@@ -531,7 +598,8 @@ void Application::CheckNewVersion() {
         retry_delay = 10;  // Reset retry delay
 
         if (ota_->HasNewVersion()) {
-            if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
+            // The name is for the screen. On the Mini Taco it is the build's own name; elsewhere the version.
+            if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareName())) {
                 return;  // This line will never be reached after reboot
             }
             // If upgrade failed, continue to normal operation
@@ -539,6 +607,12 @@ void Application::CheckNewVersion() {
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
+
+        // Mini Taco: new pictures. This comes after the program is marked valid, because it restarts, and a
+        // restart before that mark would make the bootloader go back to the older program.
+        if (ota_->HasAssetsOffer() && TakeAssetsOffer()) {
+            return;  // never reached: the Mini restarts
+        }
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
             // Exit the loop if done checking new version
             break;
@@ -566,6 +640,51 @@ void Application::CheckNewVersion() {
             }
         }
     }
+}
+
+// Mini Taco: the server's answer offered a picture image. If it is not the one in the partition, save the offer and
+// restart: CheckAssetsVersion() fetches it at the start of the next boot. Returns false when there is nothing to do.
+bool Application::TakeAssetsOffer() {
+    auto& assets = Assets::GetInstance();
+    if (!assets.has_partition()) {
+        return false;
+    }
+    mini::AssetsOffer offer{ota_->GetAssetsVersion(), ota_->GetAssetsUrl()};
+    std::string have = assets.Fingerprint();
+    switch (mini::DecideAssets(have, offer, ota_->HasNewVersion(), assets_download_tried_, CONFIG_OTA_URL)) {
+        case mini::AssetsDo::kNothing:
+            ESP_LOGI(TAG, "Assets are up to date: %s", have.c_str());
+            return false;
+        case mini::AssetsDo::kNotNow:
+            ESP_LOGW(TAG, "Assets %s offered, holding %s: not now, once for each start", offer.version.c_str(),
+                     have.c_str());
+            return false;
+        case mini::AssetsDo::kRefused:
+            ESP_LOGE(TAG, "Refusing the assets offer: the fingerprint or the address is not acceptable");
+            return false;
+        case mini::AssetsDo::kFetch:
+            break;
+    }
+
+    {
+        Settings settings("assets", true);
+        settings.SetString("download_url", offer.url);
+        settings.SetString("expect", offer.version);
+    }
+    // Restart only when the offer is really saved. Otherwise the next start would be offered it again and restart
+    // again, without end.
+    {
+        Settings saved("assets", false);
+        if (saved.GetString("download_url") != offer.url || saved.GetString("expect") != offer.version) {
+            ESP_LOGE(TAG, "Could not save the assets offer, staying with %s", have.c_str());
+            return false;
+        }
+    }
+    ESP_LOGI(TAG, "Assets %s offered, holding %s: restarting to fetch them", offer.version.c_str(), have.c_str());
+    Board::GetInstance().GetDisplay()->SetChatMessage("system", kAssetsMessage);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    Reboot();
+    return true;
 }
 
 void Application::InitializeProtocol() {

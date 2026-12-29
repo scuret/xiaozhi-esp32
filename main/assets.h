@@ -1,6 +1,7 @@
 #ifndef ASSETS_H
 #define ASSETS_H
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -42,6 +43,14 @@ public:
     bool GetAssetData(const std::string& name, void*& ptr, size_t& size);
 
     inline bool partition_valid() const { return partition_valid_; }
+    // The assets partition exists, whether or not it holds a valid image.
+    inline bool has_partition() const { return partition_ != nullptr; }
+    // Mini Taco: which image the partition holds, "<length>-<crc32>" as mini_logic.h describes it, or "none" when
+    // it holds no valid image. Worked out once, and again after a download.
+    std::string Fingerprint();
+    // Mini Taco: true once the image has been put to use for this start (Apply was called). False while a download
+    // may still replace it. Code that keeps a pointer into the image, such as the taco, waits for this.
+    inline bool settled() const { return settled_; }
     inline std::string default_assets_url() const { return default_assets_url_; }
     inline TextFontCapability text_font_capability() const { return text_font_capability_; }
 
@@ -98,6 +107,8 @@ private:
 protected:
     const esp_partition_t* partition_ = nullptr;
     bool partition_valid_ = false;
+    std::atomic<bool> settled_{false};
+    std::string fingerprint_;  // empty: not worked out yet
     std::string default_assets_url_;
     TextFontCapability text_font_capability_;
     srmodel_list_t* models_list_ = nullptr;

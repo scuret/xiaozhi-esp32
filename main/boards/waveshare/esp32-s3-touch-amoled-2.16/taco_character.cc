@@ -117,10 +117,13 @@ void TacoCharacter::Fail(const char* why, int code) {
 bool TacoCharacter::Load() {
     void* data = nullptr;
     size_t size = 0;
-    if (!Assets::GetInstance().GetAssetData(kPackName, data, size)) {
+    // The pack is read in place, so the pointer taken here must stay good until the next restart. A new picture
+    // image is only ever written before settled() turns true (see Application::CheckAssetsVersion), and the Mini
+    // restarts after it. Until then, and when the partition holds no valid image, the stock face shows.
+    auto& assets = Assets::GetInstance();
+    if (!assets.settled() || !assets.GetAssetData(kPackName, data, size)) {
         return false;  // the assets partition may not be ready yet: Tick tries again
     }
-    // Known gap: if new assets are downloaded later, the partition is remapped and this pointer goes stale.
     pack_ = static_cast<taco_pack_t*>(heap_caps_calloc(1, sizeof(taco_pack_t), MALLOC_CAP_SPIRAM));
     if (pack_ == nullptr) {
         Fail("out of memory", 0);

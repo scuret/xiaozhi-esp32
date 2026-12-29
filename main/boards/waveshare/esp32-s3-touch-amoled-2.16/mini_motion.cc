@@ -2,6 +2,7 @@
 
 #include <esp_log.h>
 
+#include "config.h"
 #include "settings.h"
 
 #define TAG "MiniMotion"
@@ -27,10 +28,12 @@ void MiniMotion::Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hook
     found_ = true;
     Settings settings("charm");
     enabled_ = settings.GetBool("motion", true);
-    saved_.screen = static_cast<int8_t>(settings.GetInt("m_screen", 0));
-    saved_.up = static_cast<int8_t>(settings.GetInt("m_up", 0));
+    // Which way the chip sits is fixed by the board (config.h). Earlier firmware learned it from touches and kept
+    // what it learned in "m_screen" and "m_up". Those could be wrong, and are no longer read or written.
+    saved_.screen = MOTION_SCREEN_SIGN;
+    saved_.up = MOTION_UP_AXIS;
     sense_.Restore(saved_);
-    ESP_LOGI(TAG, "Motion chip found. Screen side %d, up %d (0 is not learned yet).", saved_.screen, saved_.up);
+    ESP_LOGI(TAG, "Motion chip found. Fixed mounting: screen side %d, up axis %d.", saved_.screen, saved_.up);
     DisplayLockGuard lock(display);
     lv_timer_create([](lv_timer_t* t) { static_cast<MiniMotion*>(lv_timer_get_user_data(t))->Tick(); }, kTickMs, this);
 }
@@ -62,17 +65,8 @@ void MiniMotion::Tick() {
     }
     errors_ = 0;
     auto axis = [&raw](int i) { return static_cast<int16_t>(raw[i] | (raw[i + 1] << 8)) / kPerG; };
-    bool touched = !ignore_touch_ && lv_display_get_inactive_time(nullptr) < 300;
-    auto out = sense_.Feed(axis(0), axis(2), axis(4), lv_tick_get(), touched);
-
-    auto learned = sense_.learned();
-    if (!(learned == saved_)) {
-        saved_ = learned;
-        Settings settings("charm", true);
-        settings.SetInt("m_screen", learned.screen);
-        settings.SetInt("m_up", learned.up);
-        ESP_LOGI(TAG, "Learned which way the chip sits: screen side %d, up %d", learned.screen, learned.up);
-    }
+    // touched is always false: the mounting is fixed, so touches teach it nothing.
+    auto out = sense_.Feed(axis(0), axis(2), axis(4), lv_tick_get(), false);
     if (out.face_down != face_down_) {
         face_down_ = out.face_down;
         if (hooks_.face_down) hooks_.face_down(face_down_);

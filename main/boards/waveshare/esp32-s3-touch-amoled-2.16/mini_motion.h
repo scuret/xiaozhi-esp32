@@ -1,9 +1,11 @@
 // Mini Taco: shake and tilt play, from the board's motion chip (QMI8658, on the shared I2C bus).
-// Shaken, the taco gets dizzy. Tilted, he leans. Picked up, the screen wakes. Laid on its screen, it goes dark.
+// Shaken, the taco gets dizzy. Tilted left or right, he leans. Laid on its screen, it goes nearly dark.
 // The thinking is in mini_logic.h, which is tested on a computer. If the chip does not answer, all of this is off
 // and nothing else is affected.
-// Status: builds. Never run on the board. The chip's settings come from its datasheet, and nobody has checked which
-// way it sits on the board, so the Mini learns that from touches (see mini_logic.h).
+// Status: builds. The chip's settings come from its datasheet. Which way it sits on the board comes from Waveshare's
+// demos for this board and is fixed in config.h (MOTION_SCREEN_SIGN, MOTION_UP_AXIS). The first firmware learned it
+// from touches instead, and on the real board it learned the wrong axis. The fixed mounting has not yet been
+// confirmed on the board.
 #ifndef MINI_MOTION_H
 #define MINI_MOTION_H
 
@@ -29,8 +31,6 @@ public:
     void Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hooks);
     // Any thread. Kept across restarts.
     void SetEnabled(bool on);
-    // Any thread. While set, a touch teaches it nothing: the screen is dark, and the touch may be a pocket.
-    void IgnoreTouch(bool on) { ignore_touch_ = on; }
     bool found() const { return found_; }
 
 private:
@@ -47,7 +47,6 @@ private:
     bool face_down_ = false;
     int errors_ = 0;
     std::atomic<bool> enabled_{true};
-    std::atomic<bool> ignore_touch_{false};
 };
 
 #endif

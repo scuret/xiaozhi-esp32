@@ -1,6 +1,7 @@
 #include "assets.h"
 #include "application.h"
 #include "board.h"
+#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
 #include "cjson_utils.h"
 #include "display.h"
 #include "lvgl_theme.h"
@@ -51,7 +52,51 @@ bool Assets::FindPartition(Assets* assets) {
 }
 
 bool Assets::Apply(bool refresh_display_theme) {
+    // From here on fonts and pictures point into the image, so it must not be rewritten before a restart.
+    settled_ = true;
     return strategy_ ? strategy_->Apply(this, refresh_display_theme) : false;
+}
+
+// Mini Taco: the fingerprint the server knows an image by. Read from the flash itself, not from the mapping, so it
+// is the same code for a valid image, a damaged one, and one just written.
+std::string Assets::Fingerprint() {
+    if (!fingerprint_.empty()) {
+        return fingerprint_;
+    }
+    fingerprint_ = mini::kNoAssets;
+    if (partition_ == nullptr || !partition_valid_) {
+        return fingerprint_;
+    }
+    uint8_t header[mini::kAssetsHeaderSize] = {};
+    if (esp_partition_read(partition_, 0, header, sizeof(header)) != ESP_OK) {
+        return fingerprint_;
+    }
+    const uint32_t stored_len = mini::ReadAssetsHeader(header).stored_len;
+    if (!mini::AssetsLenFits(stored_len, partition_->size)) {
+        return fingerprint_;
+    }
+    constexpr size_t kChunk = 4096;
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> buffer(
+        static_cast<uint8_t*>(heap_caps_malloc(kChunk, MALLOC_CAP_INTERNAL)), &heap_caps_free);
+    if (!buffer) {
+        fingerprint_.clear();  // try again at the next ask
+        return mini::kNoAssets;
+    }
+    auto start_time = esp_timer_get_time();
+    uint32_t crc = 0;
+    for (uint32_t done = 0; done < stored_len;) {
+        size_t n = std::min<size_t>(kChunk, stored_len - done);
+        if (esp_partition_read(partition_, mini::kAssetsHeaderSize + done, buffer.get(), n) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to read the assets image for its fingerprint");
+            return fingerprint_;
+        }
+        crc = mini::Crc32(crc, buffer.get(), n);
+        done += n;
+    }
+    fingerprint_ = mini::AssetsFingerprint(stored_len, crc);
+    ESP_LOGI(TAG, "Assets fingerprint %s, worked out in %d ms", fingerprint_.c_str(),
+             int((esp_timer_get_time() - start_time) / 1000));
+    return fingerprint_;
 }
 
 bool Assets::InitializePartition() {
@@ -496,8 +541,15 @@ bool Assets::Download(std::string url,
                       std::function<void(int progress, size_t speed)> progress_callback) {
     ESP_LOGI(TAG, "Downloading new version of assets from %s", url.c_str());
 
+    if (partition_ == nullptr) {
+        ESP_LOGE(TAG, "No assets partition to download into");
+        return false;
+    }
+
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    // A line that goes quiet ends the download instead of hanging it: no answer, or no bytes, for 20 seconds.
+    http->SetTimeout(static_cast<int>(mini::kDownloadStallMs));
 
     if (auto opened = http->Open("GET", url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
@@ -546,7 +598,9 @@ bool Assets::Download(std::string url,
         return false;
     }
 
-    // Unapply the partition
+    // Unapply the partition. Nothing is erased before this point, so every refusal above leaves the old image whole.
+    settled_ = false;
+    fingerprint_.clear();
     UnApplyPartition();
 
     size_t sectors_to_erase = (content_length + SECTOR_SIZE - 1) / SECTOR_SIZE;
@@ -565,8 +619,20 @@ bool Assets::Download(std::string url,
     uint8_t header_buf[HEADER_SIZE];
     size_t header_collected = 0;
     bool success = false;
+    mini::DownloadWatch watch;
+    watch.Start(esp_timer_get_time() / 1000, content_length);
     while (true) {
+        http->SetTimeout(watch.ReadWaitMs(esp_timer_get_time() / 1000));
         auto ret = http->Read(buffer.get(), SECTOR_SIZE);
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (ret) {
+            watch.Got(static_cast<size_t>(*ret), now_ms);
+        }
+        if (auto why = watch.Check(now_ms); why != mini::DownloadWatch::Why::kFine) {
+            ESP_LOGE(TAG, "Giving up on the assets download: %s (%u of %u bytes)",
+                     mini::DownloadWatch::Say(why), (unsigned int)watch.got(), (unsigned int)content_length);
+            break;
+        }
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
             break;
@@ -598,24 +664,28 @@ bool Assets::Download(std::string url,
             // Erase sectors
             bool erase_failed = false;
             while (current_sector < needed_sectors) {
+                // Erase up to 64 KB ahead in one call: the flash chip clears a whole block far faster than the
+                // same block sector by sector, and never past what this image needs.
+                size_t count = std::min<size_t>(16, sectors_to_erase - current_sector);
                 size_t sector_start = current_sector * SECTOR_SIZE;
-                size_t sector_end = sector_start + SECTOR_SIZE;
-                if (sector_end > partition_->size) {
+                size_t sector_end = sector_start + count * SECTOR_SIZE;
+                if (count == 0 || sector_end > partition_->size) {
                     ESP_LOGE(TAG, "Sector end (%u) exceeds partition size (%lu)", sector_end,
                              partition_->size);
                     erase_failed = true;
                     break;
                 }
-                ESP_LOGD(TAG, "Erasing sector %u (offset: %u, size: %u)", current_sector,
-                         sector_start, SECTOR_SIZE);
-                esp_err_t err = esp_partition_erase_range(partition_, sector_start, SECTOR_SIZE);
+                ESP_LOGD(TAG, "Erasing %u sectors from %u (offset: %u)", count, current_sector,
+                         sector_start);
+                esp_err_t err =
+                    esp_partition_erase_range(partition_, sector_start, count * SECTOR_SIZE);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to erase sector %u at offset %u: %s", current_sector,
                              sector_start, esp_err_to_name(err));
                     erase_failed = true;
                     break;
                 }
-                current_sector++;
+                current_sector += count;
             }
 
             if (erase_failed) {
@@ -667,8 +737,15 @@ bool Assets::Download(std::string url,
         }
     }
 
+    http->Close();
+
     if (!success) {
-        ESP_LOGE(TAG, "Assets download failed");
+        // The header goes in last, and the first block erased is the one that holds it. So a download that stops
+        // part way, or a power cut, leaves a partition that reads as "no image", never as a mixed one. If nothing
+        // was erased yet, the old image is still whole and this maps it again.
+        bool old_image_kept = InitializePartition();
+        ESP_LOGE(TAG, "Assets download failed. %s", old_image_kept ? "The old image is untouched."
+                                                                   : "The partition holds no valid image now.");
         return false;
     }
 

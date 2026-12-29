@@ -1,5 +1,7 @@
 #include "ota.h"
+#include "assets.h"
 #include "assets/lang_config.h"
+#include "boards/waveshare/esp32-s3-touch-amoled-2.16/mini_logic.h"
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "settings.h"
@@ -119,6 +121,8 @@ std::unique_ptr<Http> Ota::SetupHttp() {
         ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
     }
     http->SetHeader("User-Agent", user_agent);
+    // Mini Taco: which picture image the assets partition holds, or "none", so the server can offer another.
+    http->SetHeader("Assets-Version", Assets::GetInstance().Fingerprint());
     http->SetHeader("Accept-Language", Lang::CODE);
     http->SetHeader("Content-Type", "application/json");
 
@@ -290,6 +294,15 @@ NetworkResult<> Ota::CheckVersion() {
         if (cJSON_IsString(version)) {
             firmware_version_ = version->valuestring;
         }
+        // Mini Taco: "name" is the offered build's own name, for the screen only. An older server sends none, and
+        // the screen then shows the plain number. It plays no part in deciding whether to update.
+        firmware_name_.clear();
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+        cJSON *name = cJSON_GetObjectItem(firmware, "name");
+        if (cJSON_IsString(name) && mini::IsBuildName(name->valuestring)) {
+            firmware_name_ = name->valuestring;
+        }
+#endif
         cJSON *url = cJSON_GetObjectItem(firmware, "url");
         if (cJSON_IsString(url)) {
             firmware_url_ = url->valuestring;
@@ -313,8 +326,32 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGW(TAG, "No firmware section found!");
     }
 
+    // Mini Taco: { "assets": { "version": "6412774-beffd0d2", "url": "https://" } }. The server sends it only when
+    // it offers no program update in the same answer. Whether to fetch it is decided in Application.
+    has_assets_offer_ = false;
+    cJSON *assets = cJSON_GetObjectItem(root, "assets");
+    if (cJSON_IsObject(assets)) {
+        cJSON *version = cJSON_GetObjectItem(assets, "version");
+        cJSON *url = cJSON_GetObjectItem(assets, "url");
+        if (cJSON_IsString(version) && cJSON_IsString(url)) {
+            assets_version_ = version->valuestring;
+            assets_url_ = url->valuestring;
+            has_assets_offer_ = true;
+            ESP_LOGI(TAG, "Assets offered: %s", assets_version_.c_str());
+        }
+    }
+
     cJSON_Delete(root);
     return {};
+}
+
+std::string Ota::CurrentBuildName() {
+    auto app_desc = esp_app_get_description();
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16
+    return mini::BuildName(app_desc->version, app_desc->app_elf_sha256);
+#else
+    return app_desc->version;
+#endif
 }
 
 void Ota::MarkCurrentVersionValid() {
@@ -352,6 +389,8 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    // A line that goes quiet ends the download instead of hanging it: no answer, or no bytes, for 20 seconds.
+    http->SetTimeout(static_cast<int>(mini::kDownloadStallMs));
     if (auto opened = http->Open("GET", firmware_url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
         return false;
@@ -372,6 +411,11 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         ESP_LOGE(TAG, "Failed to get content length");
         return false;
     }
+    if (content_length > update_partition->size) {
+        ESP_LOGE(TAG, "Firmware (%u bytes) is larger than its partition (%lu bytes)", (unsigned)content_length,
+                 update_partition->size);
+        return false;
+    }
 
     constexpr size_t PAGE_SIZE = 4096;
     char* buffer = (char*)heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL);
@@ -379,16 +423,39 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         ESP_LOGE(TAG, "Failed to allocate buffer");
         return false;
     }
+    // Every way out of the loop below that is not success: the half-written slot is dropped, and the running
+    // program stays the one that starts next time.
+    auto give_up = [&]() {
+        if (image_header_checked) {
+            esp_ota_abort(update_handle);
+        }
+        heap_caps_free(buffer);
+        http->Close();
+        return false;
+    };
 
     size_t buffer_offset = 0;  // Current data size in buffer
     size_t total_read = 0, recent_read = 0;
     auto last_calc_time = esp_timer_get_time();
+    // Mini Taco: on 2026-12-29 two Minis sat on a stalled download until they were switched off and on. The watch
+    // ends it after 20 seconds with no bytes, after 10 minutes in all, or when the pace cannot finish in time.
+    mini::DownloadWatch watch;
+    watch.Start(esp_timer_get_time() / 1000, content_length);
     while (true) {
+        http->SetTimeout(watch.ReadWaitMs(esp_timer_get_time() / 1000));
         auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (ret) {
+            watch.Got(static_cast<size_t>(*ret), now_ms);
+        }
+        if (auto why = watch.Check(now_ms); why != mini::DownloadWatch::Why::kFine) {
+            ESP_LOGE(TAG, "Giving up on the firmware download: %s (%u of %u bytes)", mini::DownloadWatch::Say(why),
+                     (unsigned)watch.got(), (unsigned)content_length);
+            return give_up();
+        }
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
-            heap_caps_free(buffer);
-            return false;
+            return give_up();
         }
         int n = *ret;
 
@@ -415,8 +482,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
                 if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
                     esp_ota_abort(update_handle);
                     ESP_LOGE(TAG, "Failed to begin OTA");
-                    heap_caps_free(buffer);
-                    return false;
+                    return give_up();
                 }
 
                 image_header_checked = true;
@@ -427,12 +493,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         // Write to flash when buffer is full (4KB) or it's the last chunk
         bool is_last_chunk = (n == 0);
         if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
+            if (!image_header_checked) {
+                ESP_LOGE(TAG, "The download ended before a firmware header arrived");
+                return give_up();
+            }
             auto err = esp_ota_write(update_handle, buffer, buffer_offset);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
-                esp_ota_abort(update_handle);
-                heap_caps_free(buffer);
-                return false;
+                return give_up();
             }
 
             buffer_offset = 0;
@@ -441,6 +509,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         if (is_last_chunk) {
             break;
         }
+    }
+    if (!image_header_checked) {
+        ESP_LOGE(TAG, "The download ended before a firmware header arrived");
+        return give_up();
+    }
+    if (total_read != content_length) {
+        ESP_LOGE(TAG, "Firmware download ended early: %u of %u bytes", (unsigned)total_read, (unsigned)content_length);
+        return give_up();
     }
     http->Close();
     heap_caps_free(buffer);

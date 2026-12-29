@@ -1,21 +1,26 @@
-// Mini Taco: the thinking behind shake and tilt play, the wake-up alarm, the screen's sleep, and the volume bars,
-// kept apart from the chips and the screen so it can be tested on a computer. Nothing in this file touches hardware.
+// Mini Taco: the thinking behind shake and tilt play, the wake-up alarm, the screen's dimming and sleep, the volume
+// bars, the build's name, and pictures over the air, kept apart from the chips and the screen so it can be tested on a computer. Nothing in this
+// file touches hardware.
 // Status: tested on a computer. Never run on the board, and every threshold is a starting value.
 #ifndef MINI_LOGIC_H
 #define MINI_LOGIC_H
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <string>
 
 namespace mini {
 
 // ---------- Shake, tilt, pick-up, and face down ----------
-// Feed it the motion chip's reading about 20 times a second, in g. Nobody has checked which way the chip sits on
-// the board, so it learns that from use: a touch on the screen while the Mini lies flat says which side is the
-// screen, and a touch while it stands upright says which way is up. Until it has seen each a few times, the
-// plays that need it (face down, leaning) stay off. Shake and pick-up need neither.
+// Feed it the motion chip's reading about 20 times a second, in g. Face down and leaning need to know which way
+// the chip sits. The board says so once with Restore (the Mini's config.h holds it: +Z out of the screen and +Y to
+// the top, from Waveshare's demos), and then feeds touched as false. Shake and pick-up need neither.
+// It can also learn the mounting from touches: a touch while the Mini lies flat says which side is the screen, and
+// a touch while it stands upright says which way is up. The Mini did that at first and learned the wrong axis on
+// the real board, so it no longer does. The learning stays here, tested, for a board whose mounting is not known.
 class MotionSense {
 public:
     struct Out {
@@ -199,71 +204,123 @@ inline AlarmNow AlarmAt(const Alarm& a, int wday, int second_of_day) {
     return best;
 }
 
-// ---------- The screen's sleep ----------
-// After a minute with nothing happening the screen goes dark. The Mini stays on and connected: this is not "off".
+// ---------- The screen: lit, dim, and dark ----------
+// After a minute with nothing happening the screen dims: the taco still shows, at a low brightness, to save the
+// battery. After thirty minutes with no use it goes dark. The Mini stays on and connected: dark is not "off".
+//
+// A dim screen comes back to full at a touch or a side button. The touch that brightens it does nothing else, so a
+// finger reaching for a dim screen never starts a question or presses what is under it. That touch restarts the
+// minute but does not count as use until something follows it, so a stray brush in a pocket does not keep the Mini
+// switched on. A side button on a dim screen brightens it and does its usual job as well.
+//
 // A dark screen ignores every touch, because the Mini may be in a pocket. Only a side button lights it again, and
-// that press does nothing else. Things that need the child light it by themselves: the alarm, a new card, Taco
-// starting to speak. Times are milliseconds since the Mini started.
-constexpr int64_t kScreenSleepMs = 60 * 1000;     // idle for this long, the screen sleeps
-constexpr int64_t kScreenReadMs = 5 * 60 * 1000;  // the same, while something waits on the screen to be read
+// that press does nothing else. Things that need the child light the screen by themselves: the alarm, a new card,
+// Taco starting to speak. Times are milliseconds since the Mini started.
+constexpr int64_t kScreenDimMs = 60 * 1000;         // quiet for this long, the screen dims
+constexpr int64_t kScreenSleepMs = 30 * 60 * 1000;  // unused for this long, the screen goes dark
+constexpr int64_t kScreenReadMs = 5 * 60 * 1000;    // quiet for this long before it dims, while something waits to be read
+constexpr int64_t kWakeTouchMs = 1000;              // the touch that brightens a dim screen lasts no longer than this
+constexpr int kScreenDimBrightness = 12;            // percent of the full range, never more than half the usual brightness
+
+// How bright a dim screen is, given the brightness the child or the grown-up chose (1 to 100).
+inline int DimBrightness(int usual) {
+    if (usual <= 0) return 0;
+    if (usual > 100) usual = 100;
+    int dim = usual / 2 < kScreenDimBrightness ? usual / 2 : kScreenDimBrightness;
+    return dim < 1 ? 1 : dim;
+}
 
 class ScreenSleep {
 public:
-    enum class Do { kNothing, kSleep, kWake };
+    enum class Do { kNothing, kDim, kSleep, kWake };
+    enum class Level { kLit, kDim, kDark };
+    enum class Touched {
+        kIgnored,  // the screen is dark: the touch counts for nothing
+        kWoke,     // the screen was dim: the touch brightened it, and must do nothing else
+        kUsed,     // the screen is lit: an ordinary touch
+    };
     struct Now {
-        bool busy = false;     // listening, speaking, connecting, the alarm, a pairing code, an update: never sleep
-        bool reading = false;  // a card or the Wi-Fi screen is waiting: sleep later, but not never
+        bool busy = false;     // listening, speaking, connecting, the alarm, a pairing code, an update: stay lit
+        bool reading = false;  // a card or the Wi-Fi screen is waiting: dim later
     };
 
-    // The Mini started, or came back from "off": awake, with the minute starting now.
+    // The Mini started, or came back from "off": lit, with the minute starting now.
     void Start(int64_t now_ms) {
-        asleep_ = false;
-        last_ms_ = now_ms;
+        level_ = Level::kLit;
+        used_ms_ = seen_ms_ = now_ms;
+        woke_ = false;
     }
-    bool asleep() const { return asleep_; }
-    // How long since anything happened.
-    int64_t idle_ms(int64_t now_ms) const { return now_ms - last_ms_; }
+    Level level() const { return level_; }
+    bool lit() const { return level_ == Level::kLit; }
+    bool dim() const { return level_ == Level::kDim; }
+    bool asleep() const { return level_ == Level::kDark; }
+    // How long since the Mini was used. The line to the server and the stock power timer go by this.
+    int64_t idle_ms(int64_t now_ms) const { return now_ms - used_ms_; }
 
-    // A finger on the screen. While the screen sleeps it counts for nothing, and this returns false.
-    bool Touch(int64_t now_ms) {
-        if (asleep_) return false;
-        last_ms_ = now_ms;
-        return true;
+    // A finger on the screen.
+    Touched Touch(int64_t now_ms) {
+        if (level_ == Level::kDark) return Touched::kIgnored;
+        seen_ms_ = now_ms;
+        if (level_ == Level::kDim) {
+            level_ = Level::kLit;
+            woke_ = true;
+            woke_ms_ = now_ms;
+            return Touched::kWoke;
+        }
+        // The rest of the touch that brightened the screen is still that touch.
+        if (woke_ && now_ms - woke_ms_ < kWakeTouchMs) return Touched::kUsed;
+        woke_ = false;
+        used_ms_ = now_ms;
+        return Touched::kUsed;
     }
-    // A side button. True when the screen was asleep: the press woke it, and the caller must do nothing else with it.
-    bool Button(int64_t now_ms) {
-        bool woke = asleep_;
-        asleep_ = false;
-        last_ms_ = now_ms;
-        return woke;
+    // A side button. Says what the screen was: from dark the press lit it and the caller must do nothing else with
+    // it; from dim the press brightened it and is an ordinary press as well.
+    Level Button(int64_t now_ms) {
+        Level was = level_;
+        level_ = Level::kLit;
+        used_ms_ = seen_ms_ = now_ms;
+        woke_ = false;
+        return was;
     }
-    // Something that needs the child arrived (a new card, the alarm). True when it woke the screen.
-    bool Attention(int64_t now_ms) { return Button(now_ms); }
-    // Use that is not a touch or a button (a shake, a picture from the server). It restarts the minute but never
-    // lights a dark screen.
-    void Activity(int64_t now_ms) { last_ms_ = now_ms; }
+    // Something that needs the child arrived (a new card, the alarm). True when the screen was dim or dark.
+    bool Attention(int64_t now_ms) { return Button(now_ms) != Level::kLit; }
+    // Use that is not a touch or a button (a tap that reached the taco, a picture from the server). It counts as
+    // use and restarts the minute, but never brightens a dim screen or lights a dark one.
+    void Activity(int64_t now_ms) {
+        used_ms_ = seen_ms_ = now_ms;
+        woke_ = false;
+    }
 
-    // Call a few times a second. Says when to darken the screen and when to light it.
+    // Call a few times a second. Says when to dim the screen, when to darken it, and when to light it.
     Do Tick(int64_t now_ms, const Now& in) {
         if (in.busy) {
-            last_ms_ = now_ms;
-            if (asleep_) {
-                asleep_ = false;
+            used_ms_ = seen_ms_ = now_ms;
+            woke_ = false;
+            if (level_ != Level::kLit) {
+                level_ = Level::kLit;
                 return Do::kWake;
             }
             return Do::kNothing;
         }
-        if (asleep_) return Do::kNothing;
-        if (now_ms - last_ms_ >= (in.reading ? kScreenReadMs : kScreenSleepMs)) {
-            asleep_ = true;
+        if (level_ == Level::kDark) return Do::kNothing;
+        bool quiet = now_ms - seen_ms_ >= (in.reading ? kScreenReadMs : kScreenDimMs);
+        if (quiet && now_ms - used_ms_ >= kScreenSleepMs) {
+            level_ = Level::kDark;
             return Do::kSleep;
+        }
+        if (quiet && level_ == Level::kLit) {
+            level_ = Level::kDim;
+            return Do::kDim;
         }
         return Do::kNothing;
     }
 
 private:
-    bool asleep_ = false;
-    int64_t last_ms_ = 0;
+    Level level_ = Level::kLit;
+    int64_t used_ms_ = 0;  // the last real use
+    int64_t seen_ms_ = 0;  // the last time anything happened, the touch that brightens a dim screen included
+    bool woke_ = false;    // a touch brightened the screen, and nothing has followed it yet
+    int64_t woke_ms_ = 0;
 };
 
 // Cards the Mini has been sent before. The server sends every waiting card again each time the line reopens, and
@@ -334,6 +391,210 @@ inline void ClockEncode(const struct tm& t, uint8_t r[7]) {
     r[5] = ToBcd(t.tm_mon + 1);
     r[6] = ToBcd(t.tm_year % 100);
 }
+
+// ---------- The build's name ----------
+// Every Mini build carries the base firmware's version number, so "2.6.0" says nothing about which build it is. The
+// admin page names a build "mini-2.6.0+facaa21": the number, a plus, and the first seven hex digits of the SHA-256
+// of the program's ELF file. The Mini shows the same name without "mini-", so the two can be compared by eye.
+// elf_sha256: the 32 bytes from the program's own description, or null.
+inline std::string BuildName(const std::string& version, const uint8_t* elf_sha256) {
+    if (elf_sha256 == nullptr) return version;
+    char hex[9];
+    std::snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", elf_sha256[0], elf_sha256[1], elf_sha256[2], elf_sha256[3]);
+    hex[7] = '\0';
+    return version + "+" + hex;
+}
+// What the server may send as the name of the build it offers: short, and only letters, digits, dots, plus, and
+// dash, so nothing odd reaches the screen. An older server sends none, and the plain number is shown.
+inline bool IsBuildName(const std::string& s) {
+    if (s.empty() || s.size() > 40) return false;
+    for (char c : s) {
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// ---------- Pictures over the air ----------
+// The taco's pictures, the fonts, and the stock faces live in the assets partition, not in the program. The Mini
+// tells the server which image it holds with a fingerprint, the server offers another when it has one, and the Mini
+// downloads it, checks it, and restarts.
+//
+// An assets image starts with three little-endian numbers: how many files, a 16-bit sum, and how many bytes follow.
+// Its fingerprint is "<that length in decimal>-<CRC-32 of those bytes as 8 lowercase hex digits>". The CRC-32 is
+// zlib's, so Python's zlib.crc32 gives the same number.
+constexpr size_t kAssetsHeaderSize = 12;
+constexpr char kNoAssets[] = "none";  // what the Mini reports when the partition holds no valid image
+
+// zlib's CRC-32. Start with 0, and feed the result back in to continue.
+inline uint32_t Crc32(uint32_t crc, const uint8_t* data, size_t len) {
+    static const struct Table {
+        uint32_t v[256];
+        constexpr Table() : v() {
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                v[i] = c;
+            }
+        }
+    } table;
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) crc = table.v[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    return ~crc;
+}
+
+struct AssetsHeader {
+    uint32_t files = 0;
+    uint32_t sum = 0;         // the low 16 bits of the sum of the bytes that follow
+    uint32_t stored_len = 0;  // how many bytes follow the header
+};
+inline AssetsHeader ReadAssetsHeader(const uint8_t h[kAssetsHeaderSize]) {
+    auto le = [](const uint8_t* p) {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+    AssetsHeader out;
+    out.files = le(h);
+    out.sum = le(h + 4);
+    out.stored_len = le(h + 8);
+    return out;
+}
+// A length that fits the partition. An erased partition reads as 0xFFFFFFFF, which does not.
+inline bool AssetsLenFits(uint32_t stored_len, uint64_t partition_size) {
+    return stored_len != 0 && partition_size > kAssetsHeaderSize && stored_len <= partition_size - kAssetsHeaderSize;
+}
+inline std::string AssetsFingerprint(uint32_t stored_len, uint32_t crc) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%lu-%08lx", static_cast<unsigned long>(stored_len), static_cast<unsigned long>(crc));
+    return buf;
+}
+// The fingerprint of an image held in memory, or "none" when it is cut short, too large, or its sum is wrong.
+inline std::string AssetsFingerprintOf(const uint8_t* image, size_t size, uint64_t partition_size) {
+    if (image == nullptr || size < kAssetsHeaderSize) return kNoAssets;
+    AssetsHeader h = ReadAssetsHeader(image);
+    if (!AssetsLenFits(h.stored_len, partition_size) || h.stored_len > size - kAssetsHeaderSize) return kNoAssets;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < h.stored_len; i++) sum += image[kAssetsHeaderSize + i];
+    if ((sum & 0xffff) != h.sum) return kNoAssets;
+    return AssetsFingerprint(h.stored_len, Crc32(0, image + kAssetsHeaderSize, h.stored_len));
+}
+// What a fingerprint from the server must look like: digits, a dash, eight lowercase hex digits.
+inline bool IsAssetsFingerprint(const std::string& s) {
+    size_t dash = s.find('-');
+    if (dash == std::string::npos || dash == 0 || dash > 10 || s.size() != dash + 9) return false;
+    for (size_t i = 0; i < dash; i++) if (s[i] < '0' || s[i] > '9') return false;
+    for (size_t i = dash + 1; i < s.size(); i++) {
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+    }
+    return true;
+}
+
+inline bool StartsWithNoCase(const std::string& s, const char* prefix) {
+    size_t i = 0;
+    for (; prefix[i] != '\0'; i++) {
+        if (i >= s.size()) return false;
+        char a = s[i], b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+// Pictures come over https. Plain http is taken only by a build whose own server address is plain http: a test
+// server on the home network (SERVER=http://... ./firmware/build_mini.sh). The real build never takes it.
+inline bool AssetsUrlAllowed(const std::string& url, const std::string& build_server_url) {
+    if (url.size() > 255) return false;
+    if (StartsWithNoCase(url, "https://")) return url.size() > 8;
+    if (StartsWithNoCase(url, "http://")) return url.size() > 7 && StartsWithNoCase(build_server_url, "http://");
+    return false;
+}
+
+// The answer to "the server offered an image: fetch it?"
+struct AssetsOffer {
+    std::string version;  // the fingerprint the server wants the Mini to hold
+    std::string url;
+};
+enum class AssetsDo {
+    kNothing,   // the Mini already holds it
+    kFetch,
+    kNotNow,    // a program update comes first, or this start already tried once
+    kRefused,   // the offer makes no sense, or the address is not allowed
+};
+// have: the fingerprint of what the partition holds now, or "none".
+inline AssetsDo DecideAssets(const std::string& have, const AssetsOffer& offer, bool program_update_offered,
+                             bool tried_this_start, const std::string& build_server_url) {
+    if (!IsAssetsFingerprint(offer.version) || !AssetsUrlAllowed(offer.url, build_server_url)) return AssetsDo::kRefused;
+    if (offer.version == have) return AssetsDo::kNothing;
+    if (program_update_offered || tried_this_start) return AssetsDo::kNotNow;
+    return AssetsDo::kFetch;
+}
+
+// What to do with what a download left in the partition.
+enum class AssetsAfter {
+    kRestart,  // it is the image the server named: restart and use it
+    kKeep,     // a whole image, but not the one named: use it, and the server will offer again at the next start
+    kBad,      // no valid image: the Mini runs with its built-in faces and reports "none" at the next start
+};
+// now_have: the fingerprint read back from the partition after writing. expected: what the server named, or empty
+// when nothing was named (the address was set by hand).
+inline AssetsAfter JudgeAssets(const std::string& now_have, const std::string& expected) {
+    if (now_have == kNoAssets || !IsAssetsFingerprint(now_have)) return AssetsAfter::kBad;
+    if (expected.empty() || now_have == expected) return AssetsAfter::kRestart;
+    return AssetsAfter::kKeep;
+}
+
+// When to give up on a download, for the pictures and for the program. Times are milliseconds since the Mini started.
+constexpr int64_t kDownloadStallMs = 20 * 1000;     // nothing arrived for this long
+constexpr int64_t kDownloadMaxMs = 10 * 60 * 1000;  // the whole download took this long
+constexpr int64_t kDownloadPaceMs = 60 * 1000;      // from here on, a pace that cannot finish in time also ends it
+
+class DownloadWatch {
+public:
+    enum class Why { kFine, kStalled, kTooLong, kTooSlow };
+
+    // total_bytes: the Content-Length, or 0 when it is not known.
+    void Start(int64_t now_ms, uint64_t total_bytes) {
+        start_ms_ = last_ms_ = now_ms;
+        total_ = total_bytes;
+        got_ = 0;
+    }
+    void Got(size_t bytes, int64_t now_ms) {
+        if (bytes == 0) return;
+        got_ += bytes;
+        last_ms_ = now_ms;
+    }
+    uint64_t got() const { return got_; }
+    // How long one read may wait, so that a silent line is noticed on time and a busy one never runs past the limit.
+    int ReadWaitMs(int64_t now_ms) const {
+        int64_t stall = kDownloadStallMs - (now_ms - last_ms_);
+        int64_t whole = kDownloadMaxMs - (now_ms - start_ms_);
+        int64_t wait = stall < whole ? stall : whole;
+        return wait < 1 ? 1 : static_cast<int>(wait);
+    }
+    Why Check(int64_t now_ms) const {
+        int64_t whole = now_ms - start_ms_;
+        if (total_ != 0 && got_ >= total_) return Why::kFine;  // everything is here
+        if (whole >= kDownloadMaxMs) return Why::kTooLong;
+        if (now_ms - last_ms_ >= kDownloadStallMs) return Why::kStalled;
+        // At this pace the rest would not arrive inside the limit. got / whole < total / max, without dividing.
+        if (total_ != 0 && whole >= kDownloadPaceMs &&
+            got_ * static_cast<uint64_t>(kDownloadMaxMs) < total_ * static_cast<uint64_t>(whole)) {
+            return Why::kTooSlow;
+        }
+        return Why::kFine;
+    }
+    static const char* Say(Why why) {
+        switch (why) {
+            case Why::kStalled: return "nothing arrived for 20 seconds";
+            case Why::kTooLong: return "it took more than 10 minutes";
+            case Why::kTooSlow: return "too slow to finish inside 10 minutes";
+            default: return "fine";
+        }
+    }
+
+private:
+    int64_t start_ms_ = 0, last_ms_ = 0;
+    uint64_t total_ = 0, got_ = 0;
+};
 
 }  // namespace mini
 

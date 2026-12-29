@@ -37,6 +37,15 @@
 #include <esp_timer.h>
 #include <ssid_manager.h>
 #include <wifi_manager.h>
+#include <esp_app_desc.h>
+#include <esp_heap_caps.h>
+#include <esp_image_format.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_system.h>
+#include <nvs.h>
+#include "assets.h"
+#include "system_info.h"
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
@@ -230,7 +239,7 @@ public:
         }
     }
     // Display lock held. A dark screen: a black cover over everything that also swallows every touch, the panel
-    // switched off, and the taco not drawn. "Off" on the charger and the screen's sleep both use it. The board
+    // switched off, and the taco not drawn. "Off" on the charger and the screen going dark both use it. The board
     // decides when, and sets the brightness.
     void SetDark(bool dark) {
         if (cover_ == nullptr) {
@@ -266,6 +275,44 @@ public:
     }
     // Display lock held.
     bool dark() const { return dark_; }
+    // Display lock held. A dim screen: everything still shows, under a clear cover that takes the first touch. That
+    // touch brightens the screen and does nothing else. The board sets the brightness.
+    void SetDim(bool dim) {
+        if (dim_cover_ == nullptr) {
+            if (!dim) {
+                return;
+            }
+            dim_cover_ = lv_obj_create(lv_layer_sys());
+            lv_obj_remove_style_all(dim_cover_);
+            lv_obj_set_size(dim_cover_, LV_PCT(100), LV_PCT(100));
+            lv_obj_set_style_bg_opa(dim_cover_, LV_OPA_TRANSP, 0);
+            lv_obj_add_flag(dim_cover_, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(dim_cover_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_event_cb(dim_cover_, [](lv_event_t* e) {
+                auto self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+                if (self->on_dim_touch_) {
+                    self->on_dim_touch_();
+                }
+            }, LV_EVENT_PRESSED, this);
+        }
+        if (dim == dim_) {
+            return;
+        }
+        dim_ = dim;
+        if (dim) {
+            lv_obj_remove_flag(dim_cover_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(dim_cover_, LV_OBJ_FLAG_HIDDEN);
+            // The finger that brightened the screen must not land on whatever is under it.
+            for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {
+                lv_indev_wait_release(indev);
+            }
+        }
+    }
+    // Display lock held.
+    bool dim() const { return dim_; }
+    // Set before the screen first dims. Called on the LVGL task when a finger lands on the dim screen.
+    void OnDimTouch(std::function<void()> fn) { on_dim_touch_ = std::move(fn); }
     // LVGL task. Lying on its screen: a sleepy resting face.
     void SetFaceDown(bool down) {
         face_down_ = down;
@@ -402,6 +449,9 @@ private:
     std::atomic<bool> face_down_{false};
     lv_obj_t* cover_ = nullptr;
     bool dark_ = false;  // display lock
+    lv_obj_t* dim_cover_ = nullptr;
+    bool dim_ = false;   // display lock
+    std::function<void()> on_dim_touch_;
     lv_obj_t* volume_box_ = nullptr;
     lv_obj_t* volume_bar_[mini::kVolumeBars] = {};
     lv_timer_t* volume_timer_ = nullptr;
@@ -489,15 +539,23 @@ private:
     bool no_internet_shown_ = false;
     static constexpr const char* kDictateStartNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{\"start\":true}}";
     static constexpr const char* kDictateNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{}}";
-    // Mini Taco: two kinds of dark. They are separate states, and only the dark screen itself is shared.
+    // Mini Taco: two kinds of dark, and one dim. They are separate states, and only the dark screen itself is shared.
     //
     // "Off" (off_): PWR was held while on the charger. The power chip will not cut the power with USB in, so the
     // Mini goes dark and deaf and closes its line until a side button is pressed. The wake-up alarm still rings.
     //
-    // The screen's sleep (sleep_): mini::kScreenSleepMs passed with nothing happening. Only the screen is dark.
-    // The Mini stays on its line, and a new card, the alarm, or Taco speaking lights the screen again. A touch does
-    // nothing, because the Mini may be in a pocket. A side button lights it, and that press does nothing else.
-    // mini_logic.h decides when to sleep and wake, and ScreenTick carries it out.
+    // The screen's own states (sleep_): lit, dim after mini::kScreenDimMs with nothing happening, and dark after
+    // mini::kScreenSleepMs without use. The Mini stays on its line through both, and a new card, the alarm, or Taco
+    // speaking lights the screen again.
+    //   Dim: the taco still shows, at mini::DimBrightness. A touch or a side button brings full brightness back.
+    //   The touch does nothing else. A button does its usual job as well.
+    //   Dark: a touch does nothing, because the Mini may be in a pocket. A side button lights it, and that press
+    //   does nothing else.
+    // mini_logic.h decides when to dim, darken, and wake, and ScreenTick carries it out.
+    //
+    // On battery the stock power timer still switches the Mini off about five minutes after its line closes, which
+    // is long before the thirty minutes. So on battery the screen dims and then the Mini switches off, as it did
+    // before. The dark screen is reached on the charger.
     std::atomic<bool> off_{false};
     std::mutex sleep_mutex_;
     mini::ScreenSleep sleep_;   // guarded by sleep_mutex_
@@ -517,6 +575,8 @@ private:
     MiniAlarm alarm_;
     std::atomic<bool> face_down_{false};
     static constexpr uint8_t kFaceDownBrightness = 1;
+    // What ApplyScreen last set a dim screen to, so ScreenTick can put it back if the server changes the brightness.
+    std::atomic<int> dim_level_{mini::kScreenDimBrightness};
     static constexpr uint32_t kDizzyMs = 2500;
 
     static int64_t NowMs() { return esp_timer_get_time() / 1000; }
@@ -524,6 +584,20 @@ private:
     bool ScreenAsleep() {
         std::lock_guard<std::mutex> lock(sleep_mutex_);
         return sleep_.asleep();
+    }
+    // Lit at full brightness: not "off", not dark, and not dim.
+    bool ScreenLit() {
+        if (off_) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(sleep_mutex_);
+        return sleep_.lit();
+    }
+    // The brightness the child or a grown-up chose, as Backlight::RestoreBrightness reads it.
+    static int UsualBrightness() {
+        Settings settings("display");
+        int saved = settings.GetInt("brightness", 75);
+        return saved <= 0 ? 10 : saved;
     }
 
     // Any task. Use of the Mini that is not a button: it restarts the idle minute and the stock power timer.
@@ -539,24 +613,35 @@ private:
         power_save_timer_->WakeUp();
     }
 
-    // Any task. Makes the screen match the two states: dark while "off" or asleep, lit otherwise.
+    // Any task. Makes the screen match the states: dark while "off" or asleep, dim after a quiet minute, lit otherwise.
+    // The wake-up light and lying face down set their own brightness, and both win over dim.
     void ApplyScreen() {
         DisplayLockGuard lock(display_);
-        bool dark = off_ || ScreenAsleep();
+        mini::ScreenSleep::Level level;
+        {
+            std::lock_guard<std::mutex> sleep_lock(sleep_mutex_);
+            level = sleep_.level();
+        }
+        bool dark = off_ || level == mini::ScreenSleep::Level::kDark;
+        bool dim = !dark && level == mini::ScreenSleep::Level::kDim;
         display_->SetDark(dark);
-        motion_.IgnoreTouch(dark);
+        display_->SetDim(dim);
         if (dark) {
             GetBacklight()->SetBrightness(0);
         } else if (alarm_.showing()) {
             // the wake-up light sets the brightness itself
         } else if (face_down_) {
             GetBacklight()->SetBrightness(kFaceDownBrightness);
+        } else if (dim) {
+            dim_level_ = mini::DimBrightness(UsualBrightness());
+            GetBacklight()->SetBrightness(static_cast<uint8_t>(dim_level_.load()));
         } else {
             GetBacklight()->RestoreBrightness();
         }
     }
 
-    // Any task. Something that needs the child arrived: light the screen if it sleeps. This is not a way out of "off".
+    // Any task. Something that needs the child arrived: light the screen if it is dim or dark. This is not a way out
+    // of "off".
     void WakeScreen() {
         if (off_) {
             return;
@@ -569,25 +654,41 @@ private:
         ApplyScreen();
     }
 
-    // Every side button comes here first. True when the Mini was "off" or its screen was asleep: the press lit it,
-    // and the caller must do nothing else with that press.
+    // Every side button comes here first. True when the Mini was "off" or its screen was dark: the press lit it,
+    // and the caller must do nothing else with that press. From a dim screen the press brings full brightness back
+    // and this returns false, so the button does its usual job too: the taco was showing, and a press is meant.
     bool WakeByButton() {
         if (off_) {
             SwitchOn();
             return true;
         }
-        bool woke;
+        mini::ScreenSleep::Level was;
         {
             std::lock_guard<std::mutex> lock(sleep_mutex_);
-            woke = sleep_.Button(NowMs());
+            was = sleep_.Button(NowMs());
         }
-        if (!woke) {
+        if (was == mini::ScreenSleep::Level::kLit) {
             return false;
         }
-        ESP_LOGI(TAG, "screen awake (a button)");
+        ESP_LOGI(TAG, "screen %s (a button)", was == mini::ScreenSleep::Level::kDark ? "awake" : "bright again");
         power_save_timer_->WakeUp();
         Application::GetInstance().Schedule([this]() { ApplyScreen(); });
-        return true;
+        return was == mini::ScreenSleep::Level::kDark;
+    }
+
+    // LVGL task, display lock held. A finger on the screen. On a dim screen it brings full brightness back at once,
+    // and that touch does nothing else: the clear cover took it, and SetDim makes the rest of it wait for release.
+    // It restarts the minute but is not counted as use, so one brush in a pocket does not keep the Mini switched on.
+    void OnScreenTouch() {
+        mini::ScreenSleep::Touched touched;
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            touched = sleep_.Touch(NowMs());
+        }
+        if (touched == mini::ScreenSleep::Touched::kWoke) {
+            ESP_LOGI(TAG, "screen bright again (a touch)");
+            ApplyScreen();
+        }
     }
 
     // A few times a second, on the LVGL task with the display lock held: the screen's sleep.
@@ -605,32 +706,39 @@ private:
         // a card does.
         bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
         mini::ScreenSleep::Now in;
-        // Never sleep under the alarm, or in any state but idle: listening, speaking, connecting, starting, showing
-        // a pairing code, or updating. The seconds between a question and its answer are idle, and far under a minute.
+        // Never dim or go dark under the alarm, or in any state but idle: listening, speaking, connecting, starting,
+        // showing a pairing code, or updating. The seconds between a question and its answer are idle, and far under
+        // a minute.
         in.busy = alarm_.showing() || (state != kDeviceStateIdle && !waiting_for_wifi);
+        // A card or the Wi-Fi screen stays at full brightness for five minutes, then dims like anything else.
         in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi;
-        int64_t now = NowMs();
+        if (lv_display_get_inactive_time(nullptr) < kScreenTickMs + 100) {
+            OnScreenTouch();  // counts for nothing while the screen is dark
+        }
         mini::ScreenSleep::Do what;
         {
             std::lock_guard<std::mutex> lock(sleep_mutex_);
-            if (lv_display_get_inactive_time(nullptr) < kScreenTickMs + 100) {
-                sleep_.Touch(now);  // counts for nothing while the screen sleeps
-            }
-            what = sleep_.Tick(now, in);
+            what = sleep_.Tick(NowMs(), in);
         }
         if (what != mini::ScreenSleep::Do::kNothing) {
-            ESP_LOGI(TAG, "%s", what == mini::ScreenSleep::Do::kSleep ? "screen asleep until a side button" : "screen awake");
+            ESP_LOGI(TAG, "%s", what == mini::ScreenSleep::Do::kSleep ? "screen dark until a side button" :
+                                what == mini::ScreenSleep::Do::kDim ? "screen dim until a touch or a side button" : "screen awake");
             ApplyScreen();
             return;
         }
-        // The server may set the brightness while the screen sleeps, and a wake can land in the middle of a fade.
+        // The server may set the brightness while the screen is dark or dim, and a wake can land in the middle of a
+        // fade.
         uint8_t level = GetBacklight()->brightness();
         if (display_->dark()) {
             if (level != 0) {
                 GetBacklight()->SetBrightness(0);
             }
-        } else if (level == 0 && !alarm_.showing()) {
+        } else if (alarm_.showing()) {
+            // the wake-up light sets the brightness itself
+        } else if (level == 0) {
             ApplyScreen();
+        } else if (display_->dim() && !face_down_ && level != dim_level_) {
+            ApplyScreen();  // works the dim brightness out again from the brightness now saved
         }
     }
 
@@ -725,13 +833,11 @@ private:
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
-        // Mini Taco: by the time the stock timer dims the screen it is nearly always asleep already. A dark screen
-        // stays dark.
+        // Mini Taco: the stock timer used to dim the screen to 20 here. The screen's own states do the dimming now
+        // (mini::ScreenSleep), and by the time this runs the screen is dim or dark already, so the brightness is
+        // left alone. The timer still switches the Mini off on battery, 300 seconds after its line closes.
         power_save_timer_->OnEnterSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(true);
-            if (!off_ && !ScreenAsleep()) {
-                GetBacklight()->SetBrightness(20);
-            } });
+            GetDisplay()->SetPowerSaveMode(true); });
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             ApplyScreen(); });
@@ -945,8 +1051,8 @@ private:
     // sends the question now, and a tap while he talks stops him.
     void OnTacoTap() {
         auto& app = Application::GetInstance();
-        if (off_ || ScreenAsleep()) {
-            return;  // the dark screen's cover takes every touch first, so this is only a second lock on the door
+        if (!ScreenLit()) {
+            return;  // the dark and dim screens' covers take every touch first, so this is only a second lock on the door
         }
         MarkBusy();
         switch (app.GetDeviceState()) {
@@ -972,15 +1078,19 @@ private:
                 if (off_ || ScreenAsleep() || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     return;
                 }
-                MarkBusy();
+                // On a dim screen he still gets dizzy, but the shake does not count as use and does not brighten
+                // the screen, for the same reason.
+                if (ScreenLit()) {
+                    MarkBusy();
+                }
                 display_->taco().Flash("silly", kDizzyMs);  // "silly" is his dizzy face
             },
             // Being picked up does nothing. It used to brighten a dimmed screen, but movement must not light a
             // sleeping one: a Mini riding in a pocket moves all the time.
             .pickup = nullptr,
             .face_down = [this](bool down) {
-                // Nearly dark while it lies on its screen, and back when it is turned over. A sleeping screen
-                // stays asleep either way.
+                // Nearly dark while it lies on its screen, and back when it is turned over. A dark screen stays
+                // dark either way, and a dim one goes back to dim.
                 face_down_ = down;
                 display_->SetFaceDown(down);
                 if (!alarm_.showing()) {
@@ -991,13 +1101,13 @@ private:
         });
         alarm_.Begin(i2c_bus_, display_, {
             .light = [this](int percent) {
-                // LVGL task. The alarm switches on a Mini that was "off" on its charger, and lights a sleeping screen.
+                // LVGL task. The alarm switches on a Mini that was "off" on its charger, and lights a dim or dark screen.
                 off_ = false;
                 {
                     std::lock_guard<std::mutex> lock(sleep_mutex_);
                     sleep_.Attention(NowMs());
                 }
-                if (display_->dark()) {
+                if (display_->dark() || display_->dim()) {
                     ApplyScreen();
                 }
                 power_save_timer_->WakeUp();
@@ -1096,6 +1206,7 @@ private:
         display_ = new CustomLcdDisplay(panel_io, panel,
                                         DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
         display_->taco().OnTap([this]() { OnTacoTap(); });
+        display_->OnDimTouch([this]() { OnScreenTouch(); });
         display_->OnCardAnswer([this](const std::string& id, const char* answer, bool read) { OnCardAnswer(id, answer, read); });
         display_->SetStoryHooks([this](const std::string& id, int choice) { OnStoryChoice(id, choice); }, [this]() { OnTacoTap(); });
         display_->SetWifiHooks({
@@ -1372,6 +1483,87 @@ public:
                 callback(event, data);
             }
         });
+    }
+
+    // Mini Taco: the stock status, plus the build's own name and how full the Mini is. The server reads this for
+    // the admin page's storage section. Sizes are bytes.
+    virtual std::string GetDeviceStatusJson() override {
+        std::string stock = WifiBoard::GetDeviceStatusJson();
+        cJSON* root = cJSON_Parse(stock.c_str());
+        if (root == nullptr) {
+            return stock;
+        }
+        auto app_desc = esp_app_get_description();
+        cJSON_AddStringToObject(root, "build", mini::BuildName(app_desc->version, app_desc->app_elf_sha256).c_str());
+
+        cJSON* storage = cJSON_AddObjectToObject(root, "storage");
+        cJSON_AddNumberToObject(storage, "flash", static_cast<double>(SystemInfo::GetFlashSize()));
+        cJSON* partitions = cJSON_AddArrayToObject(storage, "partitions");
+        uint32_t assets_size = 0;
+        esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+        for (; it != nullptr; it = esp_partition_next(it)) {
+            const esp_partition_t* part = esp_partition_get(it);
+            cJSON* one = cJSON_CreateObject();
+            cJSON_AddStringToObject(one, "label", part->label);
+            cJSON_AddNumberToObject(one, "size", part->size);
+            cJSON_AddItemToArray(partitions, one);
+            if (strcmp(part->label, "assets") == 0) {
+                assets_size = part->size;
+            }
+        }
+        // The program: how much of its slot the running program takes. Worked out once: it cannot change while running.
+        static uint32_t program_len = 0;
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        if (running != nullptr) {
+            if (program_len == 0) {
+                const esp_partition_pos_t pos = {.offset = running->address, .size = running->size};
+                esp_image_metadata_t meta = {};
+                if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+                    program_len = meta.image_len;
+                }
+            }
+            cJSON* program = cJSON_AddObjectToObject(storage, "program");
+            cJSON_AddStringToObject(program, "slot", running->label);
+            cJSON_AddNumberToObject(program, "size", running->size);
+            if (program_len != 0) {
+                cJSON_AddNumberToObject(program, "used", program_len);
+            }
+        }
+        // The pictures: the image's length is the first part of its fingerprint. "none" means no valid image.
+        if (assets_size != 0) {
+            cJSON* pictures = cJSON_AddObjectToObject(storage, "pictures");
+            cJSON_AddNumberToObject(pictures, "size", assets_size);
+            std::string have = Assets::GetInstance().Fingerprint();
+            uint32_t used = 0;
+            if (mini::IsAssetsFingerprint(have)) {
+                used = static_cast<uint32_t>(strtoul(have.c_str(), nullptr, 10)) + mini::kAssetsHeaderSize;
+            }
+            cJSON_AddNumberToObject(pictures, "used", used);
+        }
+        // Settings (NVS): counted in entries, not bytes.
+        nvs_stats_t nvs = {};
+        if (nvs_get_stats(nullptr, &nvs) == ESP_OK) {
+            cJSON* settings = cJSON_AddObjectToObject(storage, "settings");
+            cJSON_AddNumberToObject(settings, "used", nvs.used_entries);
+            cJSON_AddNumberToObject(settings, "free", nvs.free_entries);
+            cJSON_AddNumberToObject(settings, "total", nvs.total_entries);
+        }
+        cJSON* memory = cJSON_AddObjectToObject(storage, "memory");
+        cJSON_AddNumberToObject(memory, "internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        cJSON_AddNumberToObject(memory, "internal_total", heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+        cJSON_AddNumberToObject(memory, "internal_min_free", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+        cJSON_AddNumberToObject(memory, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        cJSON_AddNumberToObject(memory, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+        cJSON_AddNumberToObject(memory, "min_free", esp_get_minimum_free_heap_size());
+
+        char* text = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (text == nullptr) {
+            return stock;
+        }
+        std::string result(text);
+        cJSON_free(text);
+        return result;
     }
 
     virtual AudioCodec* GetAudioCodec() override {

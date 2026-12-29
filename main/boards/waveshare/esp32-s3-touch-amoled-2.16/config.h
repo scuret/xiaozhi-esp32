@@ -50,6 +50,13 @@
 #define DISPLAY_OFFSET_X  0
 #define DISPLAY_OFFSET_Y  0
 
+// How the motion chip (QMI8658) sits on this board, from Waveshare's own demos for it: +X is the screen's right,
+// +Y is the screen's top, and +Z points out of the screen. A board that mounts the chip another way changes these.
+// MOTION_SCREEN_SIGN: +1 or -1, the sign of the chip's Z that points out of the screen.
+// MOTION_UP_AXIS: which chip axis points to the top of the screen. 1 is +X, 2 is -X, 3 is +Y, 4 is -Y.
+#define MOTION_SCREEN_SIGN 1
+#define MOTION_UP_AXIS 3
+
 #define DISPLAY_BACKLIGHT_PIN GPIO_NUM_NC
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
 #endif // _BOARD_CONFIG_H_
