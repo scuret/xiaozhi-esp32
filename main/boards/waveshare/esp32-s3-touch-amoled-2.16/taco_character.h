@@ -31,6 +31,13 @@ public:
     // Any thread. The Spicy personality: he keeps the chili, and everyday faces swap for spicy ones. Kept across restarts.
     void SetSpicy(bool on);
 
+    // Any thread. For ms from now, while nothing else is going on, he wears this face (dizzy after a shake).
+    void Flash(const char* emotion, uint32_t ms);
+    // Any thread. While set, his resting face is the sleepy one (bedtime, or lying on his face).
+    void SetSleepy(bool on) { sleepy_ = on; }
+    // LVGL task only. The Mini is tilted this many degrees to the right: he leans that way, and eases back.
+    void Lean(int deg);
+
     // Set before Begin. Called on the LVGL task when he is tapped: a short touch that does not move.
     void OnTap(std::function<void()> on_tap) { on_tap_ = std::move(on_tap); }
 
@@ -56,6 +63,9 @@ private:
     std::atomic<int> mood_{TACO_MOOD_idle};
     bool failed_ = false;
     std::atomic<bool> spicy_{false};
+    std::atomic<bool> sleepy_{false};
+    std::atomic<int> flash_mood_{-1};
+    std::atomic<uint32_t> flash_until_{0};
     std::function<void()> on_tap_;
     uint32_t press_ms_ = 0;
     int press_far_ = 0;

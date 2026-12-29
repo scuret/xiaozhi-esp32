@@ -87,6 +87,19 @@ bool TacoCharacter::SetEmotion(const char* emotion) {
     return ready_;
 }
 
+void TacoCharacter::Flash(const char* emotion, uint32_t ms) {
+    int mood = taco_mood_from_emotion(emotion);
+    if (mood < 0) {
+        return;
+    }
+    flash_until_ = lv_tick_get() + ms;
+    flash_mood_ = mood;
+}
+
+void TacoCharacter::Lean(int deg) {
+    taco_head_lean(&head_, deg * 1000, lv_tick_get());
+}
+
 void TacoCharacter::Fail(const char* why, int code) {
     ESP_LOGE(TAG, "%s (%d). Showing the stock emoji instead.", why, code);
     failed_ = true;
@@ -170,8 +183,18 @@ void TacoCharacter::Tick() {
         mood = TACO_MOOD_listen;
     } else if (state == kDeviceStateSpeaking) {
         mood = TACO_MOOD_speak;
-    } else if (spicy) {
-        mood = taco_spice(static_cast<taco_mood_t>(mood));
+    } else {
+        int flash = flash_mood_;
+        if (flash >= 0 && static_cast<int32_t>(flash_until_ - now) > 0) {
+            mood = flash;
+        } else if (flash >= 0) {
+            flash_mood_ = -1;
+        } else if (sleepy_ && mood == TACO_MOOD_idle) {
+            mood = TACO_MOOD_sleepy;
+        }
+        if (spicy) {
+            mood = taco_spice(static_cast<taco_mood_t>(mood));
+        }
     }
     if (mood != shown_) {
         shown_ = mood;

@@ -22,6 +22,9 @@
 #include "taco_character.h"
 #include "charm_cards.h"
 #include "mini_wifi.h"
+#include "mini_story.h"
+#include "mini_motion.h"
+#include "mini_alarm.h"
 #include "assets/lang_config.h"
 
 #include <algorithm>
@@ -170,9 +173,45 @@ public:
         lv_obj_add_flag(corner, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(corner, [](lv_event_t* e) { static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->wifi_.Open(); },
                             LV_EVENT_CLICKED, this);
+        // Mini Taco: a story picture covers the taco while a story is told. Made before the cards, so a card covers it.
+        story_.Begin(this, on_story_choice_, on_story_tap_);
         // Mini Taco: approval cards and reminder cards cover the taco until they are answered.
         cards_.Begin(this, on_card_answer_);
         wifi_.Begin(this, wifi_hooks_);
+        // Mini Taco: bedtime. A faint amber wash over everything, like a night light. Touches pass through it.
+        warm_ = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(warm_);
+        lv_obj_set_size(warm_, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(warm_, lv_color_hex(0xFF6A00), 0);
+        lv_obj_set_style_bg_opa(warm_, LV_OPA_20, 0);
+        lv_obj_remove_flag(warm_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Any thread. Bedtime: the amber wash, and a sleepy resting face.
+    void SetBedtime(bool on) {
+        bedtime_ = on;
+        taco_.SetSleepy(on || face_down_);
+        DisplayLockGuard lock(this);
+        if (warm_ == nullptr) {
+            return;
+        }
+        if (on) {
+            lv_obj_remove_flag(warm_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    // LVGL task. Lying on its screen: a sleepy resting face.
+    void SetFaceDown(bool down) {
+        face_down_ = down;
+        taco_.SetSleepy(down || bedtime_);
+    }
+    MiniStory& story() { return story_; }
+    // Set before SetupUI runs.
+    void SetStoryHooks(MiniStory::ChoiceFn on_choice, std::function<void()> on_tap) {
+        on_story_choice_ = std::move(on_choice);
+        on_story_tap_ = std::move(on_tap);
     }
 
     TacoCharacter& taco() { return taco_; }
@@ -207,6 +246,12 @@ private:
     CharmCards::AnswerFn on_card_answer_;
     MiniWifi wifi_;
     MiniWifi::Hooks wifi_hooks_;
+    MiniStory story_;
+    MiniStory::ChoiceFn on_story_choice_;
+    std::function<void()> on_story_tap_;
+    lv_obj_t* warm_ = nullptr;
+    std::atomic<bool> bedtime_{false};
+    std::atomic<bool> face_down_{false};
 };
 
 class CustomBacklight : public Backlight {
@@ -291,6 +336,12 @@ private:
     static constexpr const char* kDictateNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/wifi_dictate\",\"params\":{}}";
     std::atomic<int64_t> last_busy_s_{0};
     std::atomic<bool> dimmed_{false};
+    // Mini Taco: shake and tilt play, and the wake-up alarm with the clock chip.
+    MiniMotion motion_;
+    MiniAlarm alarm_;
+    bool face_down_ = false;  // LVGL task only
+    static constexpr uint8_t kFaceDownBrightness = 1;
+    static constexpr uint32_t kDizzyMs = 2500;
 
     static int64_t NowSeconds() { return esp_timer_get_time() / 1000000; }
 
@@ -306,6 +357,12 @@ private:
     void LineTick() {
         auto& app = Application::GetInstance();
         DeviceState state = app.GetDeviceState();
+        if (alarm_.showing()) {
+            // The wake-up light sets the brightness itself, and the Mini must not doze off under it.
+            last_busy_s_ = NowSeconds();
+            power_save_timer_->WakeUp();
+            return;
+        }
         if (state == kDeviceStateListening || state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
             MarkBusy();
             return;
@@ -326,7 +383,7 @@ private:
         if (touch < idle) {
             idle = touch;
         }
-        if (idle < kDimSeconds && dimmed_) {
+        if (idle < kDimSeconds && dimmed_ && !face_down_) {
             MarkBusy();
         }
         if (pmic_->IsDischarging() && idle >= kLingerSeconds) {
@@ -337,6 +394,9 @@ private:
         // An open line stops the stock timer, so the screen is dimmed here. It matters most on the charger, where
         // the Mini stays on all day.
         // The server sets the brightness again each time the line reopens, so the level is checked, not only the flag.
+        if (face_down_) {
+            return;  // lying on its screen: it is already dark
+        }
         if (idle >= kDimSeconds && (!dimmed_ || GetBacklight()->brightness() != kDimBrightness)) {
             dimmed_ = true;
             GetBacklight()->SetBrightness(kDimBrightness);
@@ -503,6 +563,70 @@ private:
         }
     }
 
+    // Mini Taco: the motion chip and the clock chip. Both are allowed to be missing.
+    void InitializeMotionAndAlarm() {
+        motion_.Begin(i2c_bus_, display_, {
+            .shake = [this]() {
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    return;
+                }
+                MarkBusy();
+                display_->taco().Flash("silly", kDizzyMs);  // "silly" is his dizzy face
+            },
+            .pickup = [this]() {
+                // Wake a dimmed screen. Nothing else: a Mini riding in a bag must still be able to switch itself off.
+                if (dimmed_ && !face_down_) {
+                    MarkBusy();
+                }
+            },
+            .face_down = [this](bool down) {
+                face_down_ = down;
+                display_->SetFaceDown(down);
+                if (alarm_.showing()) {
+                    return;
+                }
+                if (down) {
+                    dimmed_ = true;
+                    GetBacklight()->SetBrightness(kFaceDownBrightness);
+                } else {
+                    dimmed_ = true;  // so MarkBusy brings the brightness back
+                    MarkBusy();
+                }
+            },
+            .lean = [this](int deg) { display_->taco().Lean(deg); },
+        });
+        alarm_.Begin(i2c_bus_, display_, {
+            .light = [this](int percent) {
+                dimmed_ = false;
+                power_save_timer_->WakeUp();
+                if (GetBacklight()->brightness() != percent) {
+                    GetBacklight()->SetBrightness(static_cast<uint8_t>(percent));
+                }
+            },
+            .done = [this]() {
+                GetBacklight()->RestoreBrightness();
+                last_busy_s_ = NowSeconds();
+            },
+            .ring = []() {
+                Application::GetInstance().Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.PlaySound(Lang::Sounds::OGG_SUCCESS);
+                    }
+                });
+            },
+        });
+    }
+
+    // A choice on a story picture was tapped. The server makes it the child's next turn.
+    void OnStoryChoice(const std::string& id, int choice) {
+        MarkBusy();
+        cJSON* params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "id", id.c_str());
+        cJSON_AddNumberToObject(params, "choice", choice);
+        SendNote("notifications/story_choice", params);
+    }
+
     // A card was answered on the screen. The server decides what the answer does.
     void OnCardAnswer(const std::string& id, const char* answer, bool read) {
         MarkBusy();
@@ -510,9 +634,14 @@ private:
         cJSON_AddStringToObject(params, "id", id.c_str());
         cJSON_AddStringToObject(params, "answer", answer);
         cJSON_AddBoolToObject(params, "read", read);
+        SendNote("notifications/card", params);
+    }
+
+    // Takes params.
+    void SendNote(const char* method, cJSON* params) {
         cJSON* note = cJSON_CreateObject();
         cJSON_AddStringToObject(note, "jsonrpc", "2.0");
-        cJSON_AddStringToObject(note, "method", "notifications/card");
+        cJSON_AddStringToObject(note, "method", method);
         cJSON_AddItemToObject(note, "params", params);
         char* text = cJSON_PrintUnformatted(note);
         cJSON_Delete(note);
@@ -566,6 +695,7 @@ private:
                                         DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
         display_->taco().OnTap([this]() { OnTacoTap(); });
         display_->OnCardAnswer([this](const std::string& id, const char* answer, bool read) { OnCardAnswer(id, answer, read); });
+        display_->SetStoryHooks([this](const std::string& id, int choice) { OnStoryChoice(id, choice); }, [this]() { OnTacoTap(); });
         display_->SetWifiHooks({
             .busy = [this]() { MarkBusy(); },
             .phone_setup = [this]() { EnterWifiConfigMode(); },
@@ -719,6 +849,51 @@ private:
                 display_->wifi().OnDictated(properties["text"].value<std::string>(), properties["error"].value<std::string>());
                 return true;
             });
+        mcp_server.AddTool("self.story.show",
+            "Show a story picture. scene is one of: forest, ocean, space, castle, mountain, farm, city, desert, snow, night. a and b are two choices to tap, or both empty.",
+            PropertyList({Property("id", kPropertyTypeString), Property("scene", kPropertyTypeString),
+                          Property("caption", kPropertyTypeString), Property("a", kPropertyTypeString),
+                          Property("b", kPropertyTypeString)}),
+            [this](const PropertyList& properties) {
+                MarkBusy();
+                display_->story().Show(properties["id"].value<std::string>(), properties["scene"].value<std::string>(),
+                                       properties["caption"].value<std::string>(), properties["a"].value<std::string>(),
+                                       properties["b"].value<std::string>());
+                return true;
+            });
+        mcp_server.AddTool("self.story.clear",
+            "Take the story picture off the screen.",
+            PropertyList(), [this](const PropertyList& properties) {
+                display_->story().Clear();
+                return true;
+            });
+        mcp_server.AddTool("self.taco.set_bedtime",
+            "Switch the bedtime look on or off: a warm, dim screen and a sleepy taco.",
+            PropertyList({Property("on", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                display_->SetBedtime(properties["on"].value<bool>());
+                return true;
+            });
+        mcp_server.AddTool("self.taco.set_motion",
+            "Switch shake and tilt play on or off.",
+            PropertyList({Property("on", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                motion_.SetEnabled(properties["on"].value<bool>());
+                return true;
+            });
+        mcp_server.AddTool("self.alarm.set",
+            "Set the wake-up alarm, which the device keeps and rings itself. minute is minutes after midnight, days has one bit a day with Sunday as bit 0, and light is the minutes of wake-up light before it.",
+            PropertyList({Property("on", kPropertyTypeBoolean), Property("minute", kPropertyTypeInteger, 0, 1439),
+                          Property("days", kPropertyTypeInteger, 0, 127), Property("light", kPropertyTypeInteger, 0, 30)}),
+            [this](const PropertyList& properties) {
+                mini::Alarm alarm;
+                alarm.on = properties["on"].value<bool>();
+                alarm.minute = properties["minute"].value<int>();
+                alarm.days = properties["days"].value<int>();
+                alarm.light = properties["light"].value<int>();
+                alarm_.Set(alarm);
+                return true;
+            });
         mcp_server.AddTool("self.taco.set_spicy",
             "Switch the taco's Spicy faces on or off.",
             PropertyList({Property("on", kPropertyTypeBoolean)}),
@@ -743,6 +918,7 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeLineTimer();
+        InitializeMotionAndAlarm();
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
             display_->wifi().OnConnectFailed(ssid, reason, chosen);
         });
