@@ -851,15 +851,18 @@ void Application::InitializeProtocol() {
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                // Mini Taco: "followup": false here says the answer did not end with a question, so the Mini does
+                // not listen again by itself. The server knows that only once the answer is whole.
+                bool asked = !cJSON_IsFalse(cJSON_GetObjectItem(root, "followup"));
+                Schedule([this, asked]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                             if (speech_hooks_.end) {
                                 // Queued, so the idle state is shown first and the board decides after it.
-                                Schedule([this, packets = speech_packets_.load(), aborted = aborted_]() {
+                                Schedule([this, packets = speech_packets_.load(), aborted = aborted_, asked]() {
                                     if (speech_hooks_.end) {
-                                        speech_hooks_.end(packets, aborted);
+                                        speech_hooks_.end(packets, aborted, asked);
                                     }
                                 });
                             }
@@ -1244,7 +1247,15 @@ void Application::HandleStateChangedEvent() {
     // Mini Taco: the microphone is looked at for an interrupt only while Taco talks, and the echo canceller this
     // code switched on goes off again at rest.
     if (new_state != kDeviceStateSpeaking) {
-        barge_armed_ = false;
+        // He was not stopped by a voice, so the microphone sound kept back while he talked is of no use. Left in
+        // the queue it would be sent as the first half second of the next question, or of the follow-up window,
+        // where the server took his leftover voice for the child's and ended the listening after it.
+        if (barge_armed_.exchange(false)) {
+            audio_service_.TrimSendQueue(0);
+        }
+    }
+    if (new_state != kDeviceStateSpeaking && new_state != kDeviceStateListening) {
+        mic_kept_open_ = false;
     }
     if (mini_aec_on_ && !live_call_.load() && new_state != kDeviceStateSpeaking && new_state != kDeviceStateListening) {
         mini_aec_on_ = false;
@@ -1294,6 +1305,14 @@ void Application::HandleStateChangedEvent() {
                     StartListeningAudio();
                 }
             } else {
+                // Mini Taco: the microphone was left running through the answer (voice interrupt), and a held
+                // button ended it. Nothing above sent "listen start", so the server would never hear the
+                // question: send it here, with only fresh sound behind it.
+                if (mic_kept_open_ && protocol_) {
+                    audio_service_.TrimSendQueue(0);
+                    protocol_->SendStartListening(listening_mode_);
+                }
+                mic_kept_open_ = false;
                 ConfigureWakeWordForListening();
             }
             break;
@@ -1312,6 +1331,7 @@ void Application::HandleStateChangedEvent() {
                 barge_fired_ = false;
                 barge_armed_ = barge_want_ && !live_call_.load();
                 barge_want_ = false;
+                mic_kept_open_ = barge_armed_.load();
                 if (!barge_armed_.load()) {
                     audio_service_.TrimSendQueue(0);  // a live call starts with fresh sound
                 }
@@ -1426,8 +1446,12 @@ void Application::StartListeningAudio() {
 
     // Send the start listening command
     const bool followup = followup_.load();
+    // Only sound from now on belongs to this question: nothing older may still be waiting to be sent.
+    audio_service_.TrimSendQueue(0);
+    mic_kept_open_ = false;
     protocol_->SendStartListening(listening_mode_, followup);
     audio_service_.EnableVoiceProcessing(true);
+    followup_frames_at_open_ = audio_service_.captured_frames();
     followup_open_ = followup;
 
     ConfigureWakeWordForListening();
@@ -1539,6 +1563,7 @@ void Application::FireBarge() {
         return;
     }
     ESP_LOGI(TAG, "voice interrupt: stopping the answer and listening");
+    mic_kept_open_ = false;  // this sends its own "listen start", marked as an interrupt
     AbortSpeaking(kAbortReasonNone);
     audio_service_.ResetDecoder();
     audio_service_.TrimSendQueue(barge_hooks_.keep_packets);

@@ -408,7 +408,13 @@ void AfeAudioEngine::ApplyAfeControls() {
         } else {
             afe_iface_->disable_aec(afe_data_);
         }
+        aec_applied_.store(enable_aec);
     }
+}
+
+bool AfeAudioEngine::IsDeviceAecRunning() const {
+    return afe_data_ != nullptr && aec_applied_.load() && event_group_ != nullptr &&
+           (xEventGroupGetBits(event_group_) & kAfeActive) != 0;
 }
 
 void AfeAudioEngine::ApplyPendingReset() {

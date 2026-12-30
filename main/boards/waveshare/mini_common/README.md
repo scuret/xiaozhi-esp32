@@ -275,15 +275,15 @@ Status: builds for both boards, and the rules pass 90 new checks on a computer. 
 
 ### The follow-up window
 
-After Taco finishes a spoken answer, the Mini opens its microphone by itself for a few seconds, so the child can reply without tapping again. The rules are in `mini_follow_logic.h`, the ring is `mini_follow.cc`, and the part that needs the line and the microphone is in `main/application.cc` (`StartFollowUp`, `PromoteFollowUp`, and the `tts` messages).
+After Taco finishes a spoken answer that ends with a question, the Mini opens its microphone by itself for a few seconds, so the child can reply without tapping again. After any other answer no window opens, and the child taps or holds the button to speak (changed 2026-12-30: before that, a window opened after every answer). The rules are in `mini_follow_logic.h`, the ring is `mini_follow.cc`, and the part that needs the line and the microphone is in `main/application.cc` (`StartFollowUp`, `PromoteFollowUp`, and the `tts` messages).
 
 - **The setting.** `self.followup.set {seconds}`: 0 is off, and 3 to 8 is on (1 and 2 become 3, more than 8 becomes 8). It is kept in the settings store (`followup`) and starts at 0, so nothing changes until the server sets it. `self.get_device_status` carries `followup_s`.
-- **When a window opens.** After a `tts start` that did not say `"followup": false`, with at least three packets of sound in it, ended by `tts stop` and not by the child's tap, when the Mini is back at rest with nothing else on the screen.
+- **When a window opens.** After a `tts start` that did not say `"followup": false`, with at least three packets of sound in it, ended by a `tts stop` that did not say `"followup": false` either, and not by the child's tap. The server reads the answer's last sentence and says on the `tts stop` whether it asked a question: only the server knows that, and only once the answer is whole. A refusal for this reason logs `follow-up: not opened (he did not ask a question)`. The window opens when the Mini is back at rest with nothing else on the screen.
 - **What blocks it.** A card, a timer (counting, chiming, or "Time's up!"), a game, a call, a story picture with two choices, the Wi-Fi screen, the alarm, ears off, a dim or dark screen, "off", lying face down, Find my Taco, and a closed line. A story picture with no choices does not block it. Nor does the bedtime look: the Mini leaves bedtime to the server, which is expected to set the length to 0 for wind-down. Each refusal writes one log line that starts with `follow-up:`.
 - **One answer, one window.** Each spoken answer opens one window at most. A silent window is followed by nothing, so two windows never open in a row with nothing said between them.
 - **Six in a row.** After six windows in a row with no tap and no button between them, no more open until the child taps or presses. This is our own addition: a voice on a television could otherwise keep Taco answering all night.
 - **How the microphone opens.** The Mini waits for the speaker to finish (the firmware's own "playback drained" event, at most 3 seconds), then sends the usual `listen start` with one more field, `"followup": true`, and starts sending sound. The mode on the wire is `manual`, the same as after a tap: on this firmware the server ends a tapped question at a pause, and "manual" only means that the Mini goes back to rest after the answer. The decision is made on the main task and the window is timed on the screen's task, so the window is only believed to have ended elsewhere once the main task has said the listening started (`FollowUp::Started`). Without that, a tick in between could forget the window and leave the microphone open with nothing to close it.
-- **The mark.** A soft green ring breathes round the ear in the bottom left corner for as long as the microphone is open. The status line says "Listening" as it does after a tap. The ring's size is in each board's `mini_layout.h` (`kFollowRing`, `kFollowRingWidth`).
+- **The mark.** A soft green ring breathes round the ear in the bottom left corner for as long as the microphone is recording. It follows the microphone, not the intent: it lights only once two 60 ms frames of sound have really been captured after the speaker finished (`kFollowRingAfterFrames`, `FollowCapturing`), and it goes out the moment the listening ends, whoever ended it. Those first frames are sent like the rest, so a word begun as the ring appears is whole. When the server ends a window, it sends an empty `tts start`, `tts stop` pair, and that puts the ring out. The status line says "Listening" as it does after a tap. The ring's size is in each board's `mini_layout.h` (`kFollowRing`, `kFollowRingWidth`).
 - **How it closes.** The firmware has a voice detector (Espressif's AFE with the WebRTC detector, which every Mini build includes), and the window uses it. With no voice for the set seconds, the Mini sends `listen stop` and rests. The detector is not believed for the first 400 ms, when it may hear the speaker's tail. Once it hears a voice, the question is the server's to end at a pause, as after a tap, and the Mini itself closes the window only after 8 seconds of quiet, or 30 seconds in all.
 - **A tap or BOOT during the window.** In a window where nothing has been heard, either one makes it an ordinary question: the Mini sends `listen stop`, then a plain `listen start`, and goes on listening with the microphone open. BOOT then sends its "held" notes as always. A tap after the child has begun to speak sends the question now, as a tap does while he listens.
 - **The screen's minute.** A window in which nothing is heard is not use. It does not restart the minute before the screen dims, and it does not hold off the stock power timer. A Mini left alone dims one minute after Taco stopped talking, and switches off on battery when it would have.
@@ -291,7 +291,7 @@ After Taco finishes a spoken answer, the Mini opens its microphone by itself for
 
 What the server must send or put up with:
 
-- `"followup": false` on every `tts start` that must not be followed by a window. Without the field a window is allowed.
+- `"followup": false` on every `tts start` that must not be followed by a window, and `"followup": false` on the `tts stop` of an answer that did not end with a question. Without the field on both, a window is allowed.
 - A `listen start` with `"followup": true` and `"mode": "manual"`. If the turn holds no words the server stays silent. It may still send the empty `tts start`, `tts stop` pair: that pair holds no sound and never opens a window.
 - A `listen stop` arriving after the server has already ended the question at a pause, when its answer is slow. It should be ignored, as it is today.
 - A `listen stop` and a plain `listen start` back to back, when the child taps or holds BOOT in a window.
@@ -332,9 +332,9 @@ The stock error sound (`exclamation`), server alert sound (`vibration`), and low
 ### Check these on a real board
 
 1. Start the Mini and look at the log for `Motion chip found`. Ask Taco something: the answer plays and nothing new happens, because the window is off until the server sets it.
-2. Set the window to 5 seconds on the server. Ask something. When he stops talking, the green ring breathes round the ear, with no cut-off last word and no ring before he has finished.
+2. Set the window to 5 seconds on the server. Ask something he answers with a question of his own ("Ask me a riddle"). When he stops talking, the green ring breathes round the ear, with no cut-off last word and no ring before he has finished.
 3. Say nothing. The ring goes after about 5 seconds, Taco says nothing, and no second ring comes.
-4. Ask again, and answer him inside the window without tapping. He answers, and the ring comes back.
+4. Ask again, and answer him inside the window without tapping, starting the moment the ring lights. He answers with your first word whole, and the ring comes back only if he asked another question. Then ask something he answers with a plain statement: no ring, and `follow-up: not opened (he did not ask a question)` in the log.
 5. Play his own voice loudly near the microphone at the moment the window opens. The log should not say a voice was heard in the first moment. If the window often runs 8 seconds with nobody talking, the detector is hearing the room: say so.
 6. Tap him during an empty window, then talk: an ordinary question. Do the same with BOOT held, on both boards.
 7. With a card showing, a timer running, a game, the ears off, and the Mini face down: no ring after an answer, and a `follow-up: not opened (...)` line in the log.
@@ -348,7 +348,7 @@ The stock error sound (`exclamation`), server alert sound (`vibration`), and low
 
 ## Voice interrupt, live calls, and the motion reading (2026-12-30)
 
-None of this has run on a board. Every number is a starting value.
+The first build with these features installed and started on a real 2.16 on 2026-12-30. Talking over Taco did nothing there, and the server saw no attempt. The voice interrupt below is the rule and the numbers as changed that evening, and the changed version has not run on a board. Live calls and the motion reading have not been tried on a board. Every number is a starting value.
 
 Both features need echo cancelling, and only the 2.16 has it: its second codec chip (ES7210) records what the speaker is sent, and Espressif's canceller takes that out of the microphone. Each board's `mini_layout.h` says so with `kHasEchoCancel` (2.16 true, 1.8 false). A board without it registers neither tool below, and that is how the server knows. Nothing about the 1.8 changes.
 
@@ -360,23 +360,33 @@ While Taco speaks an ordinary answer, the microphone stays open with the cancell
 2. sends `listen start` with `"mode": "manual"` and `"interrupt": true`,
 3. sends the sound from the last 600 ms (`kBargeKeepPackets`, 10 packets) and goes on listening, as after a tap. The server ends the question at a pause.
 
-| What | Where | Starting value |
-|---|---|---|
-| Nothing counts this long after an answer starts | `kBargeSettleMs` | 500 ms |
-| The cleaned microphone must be this loud | `kBargeMinDb` | -32 dB below full scale |
-| ... and this far above what is left of Taco's voice | `kBargeOverLeakDb` | 10 dB |
-| What is left of his voice before anything is learned (cleaned minus played) | `kBargeLeakStartDb` | -20 dB |
-| How fast that estimate may fall, and its floor | `kBargeLeakFallDbPerS`, `kBargeLeakFloorDb` | 3 dB a second, -50 dB |
-| How long speech must last, and the longest gap in it | `kBargeSustainMs`, `kBargeGapMs` | 360 ms, 150 ms |
-| How long a played level still counts as playing | `kBargePlayHoldMs` | 300 ms |
-| Interrupts in a row with no words before it locks | `kBargeMisses` | 2 |
+The numbers are `BargeTuning` in `mini_barge_logic.h`. The server sets them through `self.interrupt.set`, so tuning needs no new firmware. `on` is kept in settings. The numbers are kept in memory only: after a restart they are the starting values until the server sends its own, and one left out of a call goes back to its starting value. `BargeTuned` keeps each inside its range, so a wrong number cannot make the Mini deaf for good or stop him at every breath.
 
-- The canceller's own voice detector must say "speech" on each frame that counts.
+| What | Argument of `self.interrupt.set` | Starting value | Range |
+|---|---|---|---|
+| The cleaned microphone must be at least this loud | `min_db` | -38 dB below full scale | -60 to -10 |
+| ... and this far above what is left of Taco's voice | `over_db` | 8 dB | 3 to 30 |
+| How long speech must last | `sustain_ms` | 300 ms | 120 to 1500 |
+| The longest gap in it (always shorter than the speech) | `gap_ms` | 150 ms | 60 to 500 |
+| Nothing counts this long after an answer starts | `settle_ms` | 500 ms | 200 to 3000 |
+| The voice detector must agree | `vad` | true | |
+| What is left of his voice before anything is learned (cleaned minus played) | `leak_start_db` | -20 dB | -60 to 0 |
+| How fast that estimate may climb after the settle | `leak_rise` | 6 dB a second | 0 to 60 |
+| How fast it may fall | `leak_fall` | 3 dB a second | 0 to 30 |
+| Its floor | `leak_floor_db` | -50 dB | -80 to -10 |
+
+Four numbers stay fixed in the header: a played level still counts as playing for 300 ms (`kBargePlayHoldMs`), two interrupts in a row with no words lock it (`kBargeMisses`), the settle may lower the estimate carried from the last answer by 6 dB at most (`kBargeSettleDropDb`), and the sound sent begins 10 packets back (`kBargeKeepPackets`).
+
+What was wrong in the first version: the estimate of his leftover voice jumped up at once to any frame that did not count, the child's own first syllable included, so each frame of a rising voice set the bar above itself and an ordinary voice could never clear it. The fixed floor of -32 dB was also above about half of real tapped questions. The estimate is now learned in the first `settle_ms` of each answer and climbs slowly after that.
+
+- The canceller's own voice detector must say "speech" on each frame that counts, unless the server sent `vad: false`.
 - It is off for a line the server marks (`tts start` with `"followup": false` or `"interrupt": false`): pause and limit lines, announcements, a timer's "Time's up", anything that is not an answer. It is also off with the ears off, in "off" on the charger, while the alarm shows, a timer chimes, a game, a call, a card, or the Wi-Fi screen is up, in the bedtime look, during a Find chirp, and face down. `WhyNoBarge` in the logic header is the whole list, and the log line `voice interrupt: not for this answer (...)` names the reason.
 - Two interrupts in a row that ended with no answer (fewer than 3 packets of speech came back) lock it until someone touches the screen or a button. A television must not keep cutting him off.
 - `self.interrupt.set {on}` is the grown-up's switch, kept in settings as `interrupt`, on by default. The status report has `interrupt` on a board that can.
 - After an interrupt the child's words are the next turn. The follow-up window does not open on top of it: the Mini is already listening, and the answer that follows gets its window as usual.
-- The log has counts and levels only: `voice interrupt: a voice stopped him (N frames heard, N counted, loudest -19 dB, his own voice left over -41 dB under what is played)`, and `voice interrupt: not needed (...)` with the same numbers after an answer nobody stopped. Never sound or words.
+- **The note to the server.** After each answer, and when a stop is decided, the Mini sends `notifications/interrupt` (`BargeNoteJson`): whether it was armed and the one fixed word for why not, whether a voice stopped him, whether the echo canceller was running, how long it looked, frames heard, called speech by the detector, and counted, the longest run, the levels (loudest, mean, played, left over), how close a frame came to the bar, and the numbers in force. Numbers and one fixed word only: never sound, never words. Before this the same facts went only to the serial port, so a failed try left nothing to read without a cable.
+- **No stale sound.** When an answer ends without a stop, the microphone sound kept back while he talked is dropped. Left in the queue, up to 600 ms of it was sent as the start of the next question or follow-up window.
+- The serial log has counts and levels only: `voice interrupt: a voice stopped him (N frames heard, N counted, loudest -19 dB, his own voice left over -41 dB under what is played)`, and `voice interrupt: not needed (...)` with the same numbers after an answer nobody stopped. Never sound or words.
 
 Cost: the audio front end (about 46 kB of internal memory and 0.9 MB of PSRAM by Espressif's table) was already allocated with the canceller in it, so memory does not change. What changes is that it now runs while Taco speaks: Espressif gives about 48% of one core on an ESP32-S3 for this front end, where before the microphone path rested during speech. The taco's lips and face draw on the other tasks at the same time, so watch for stutter in the animation or the voice. Speaking time costs more battery for the same reason. Nobody has measured either.
 
@@ -397,9 +407,9 @@ A call between two Minis that both have echo cancelling is live: both talk and h
 ### Check these on real 2.16s
 
 1. Ask for a long answer and say "Taco, stop" or a new question over it at arm's length, at volume 3 and at volume 5. He should stop within half a second and answer the new question. Read the `voice interrupt:` lines for the levels.
-2. Let him talk through a long answer in a quiet room and say nothing. He must never stop by himself. If he does, the canceller leaves more of his voice than the numbers assume: raise `kBargeOverLeakDb` or `kBargeMinDb`.
+2. Let him talk through a long answer in a quiet room and say nothing. He must never stop by himself. If he does, the canceller leaves more of his voice than the numbers assume: have the server raise `over_db` or `min_db`.
 3. Cough once, clap, and shut a door while he talks: no stop. Play a television near him: at most two false stops, then `two in a row held no words. Off until the Mini is touched.` in the log.
-4. If he never stops for a voice, read `loudest` and `left over` in the log. A `loudest` under -32 dB while you talked means `kBargeMinDb` is too high for this microphone. The 2.16's microphone gain is 30 dB, and his own voice may clip the microphone: if `left over` stays near -20 dB, the canceller is not converging. `counted` at 0 with a loud `loudest` means the voice detector never said "speech".
+4. If he never stops for a voice, read the note the server logged for that answer. Not armed with the word `off` means the server switched it off. The echo canceller not running is a firmware fault. A `loudest` under `min_db` while you talked means `min_db` is too high for this microphone. A frame that came within a few dB of the bar means `over_db` or `min_db` is that much too high. The 2.16's microphone gain is 30 dB, and his own voice may clip the microphone: if `left over` stays near -20 dB, the canceller is not converging. `counted` at 0 with a loud `loudest` means the voice detector never said "speech".
 5. Watch the lips and listen for clicks in his voice while he talks with the interrupt on. Compare with it off (`self.interrupt.set {on: false}`).
 6. With the alarm ringing, a timer's "Time's up", a game, the ears off, the bedtime look, and face down: talking does nothing.
 7. Call one 2.16 from the other. Both screens say "Live call". Talk at the same time in two rooms. Listen for your own voice coming back (echo) and for howling with the two in one room.

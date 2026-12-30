@@ -1,12 +1,17 @@
-// Mini Taco: the follow-up window. After Taco finishes an ordinary spoken answer, the Mini opens its microphone
-// by itself for a few seconds, so the child can reply without tapping again. This file holds every decision
+// Mini Taco: the follow-up window. After Taco finishes an answer that ends by asking the child a question, the
+// Mini opens its microphone by itself for a few seconds, so the child can reply without tapping again. When he
+// is done talking and asked nothing, no window opens and the child taps to speak. This file holds every decision
 // about it and needs no hardware. firmware/test/mini_logic_test.cc in the minitaco repo checks it on a computer.
 //
 // The rules:
 //   - The server sets the length with self.followup.set: 0 is off, 3 to 8 seconds is on. It starts at 0.
-//   - A window opens only after a spoken answer: a "tts start" that did not say "followup": false, with sound in
-//     it, ended by "tts stop" and not by the child's tap. Each answer opens one window at most, so two windows
-//     never open in a row with nothing said between them.
+//   - A window opens only after a spoken answer that asked a question: a "tts start" that did not say
+//     "followup": false, with sound in it, ended by a "tts stop" that did not say "followup": false either, and
+//     not by the child's tap. The server reads the answer's last sentence and says so on the "tts stop". Each
+//     answer opens one window at most, so two windows never open in a row with nothing said between them.
+//   - The listening mark (the green ring) follows the microphone, not the intent: it lights only once
+//     kFollowRingAfterFrames frames of sound have really been captured after the speaker finished, and it goes
+//     out the moment the listening ends, whoever ended it. What is said while it is lit is being recorded.
 //   - It opens only when the Mini is back at rest with nothing else on the screen, the ears are on, and the line
 //     to the server is open.
 //   - It closes after the set seconds with no voice. Once a voice is heard, the server ends the question at a
@@ -31,6 +36,15 @@ constexpr int64_t kFollowHeardQuietMs = 8000;   // after a voice was heard, the 
 constexpr int64_t kFollowLongestMs = 30000;     // and never keeps one open longer than this
 constexpr int64_t kFollowDrainMs = 3000;        // waiting for the speaker to finish before the microphone opens: give up after this
 constexpr int kFollowChainMax = 6;              // windows in a row with no tap or button between them
+// The ring lights once this many 60 ms frames of microphone sound have been captured since the listening
+// started. They are sent to the server like the rest, so a word begun as the ring appears is whole.
+constexpr uint32_t kFollowRingAfterFrames = 2;
+
+// Is the microphone really recording for this window? listen_sent: "listen start" has gone to the server and the
+// microphone was opened. frames_now, frames_at_open: the count of captured frames now, and when it was opened.
+inline bool FollowCapturing(bool listen_sent, uint32_t frames_now, uint32_t frames_at_open) {
+    return listen_sent && frames_now - frames_at_open >= kFollowRingAfterFrames;
+}
 
 // What self.followup.set stores: 0, or 3 to 8.
 inline int FollowSeconds(int asked) {
@@ -60,7 +74,7 @@ struct FollowScreen {
 };
 
 enum class FollowBlock {
-    kNone, kSwitchedOff, kNotAllowed, kNoAnswer, kStopped, kChain,
+    kNone, kSwitchedOff, kNotAllowed, kNoQuestion, kNoAnswer, kStopped, kChain,
     kNotIdle, kEarsOff, kOff, kLineClosed, kCard, kTimer, kGame, kCall, kStory, kWifi, kAlarm, kDim, kDark,
     kFaceDown, kChirp,
 };
@@ -70,6 +84,7 @@ inline const char* FollowBlockName(FollowBlock b) {
         case FollowBlock::kNone: return "none";
         case FollowBlock::kSwitchedOff: return "switched off";
         case FollowBlock::kNotAllowed: return "the server said no";
+        case FollowBlock::kNoQuestion: return "he did not ask a question";
         case FollowBlock::kNoAnswer: return "nothing was spoken";
         case FollowBlock::kStopped: return "the child stopped him";
         case FollowBlock::kChain: return "too many in a row";
@@ -128,14 +143,16 @@ public:
     void SpeechStart(bool allowed) { armed_ = allowed; }
 
     // "tts stop", with the Mini back at rest. packets: how many packets of sound the answer held. aborted: the
-    // child stopped him. True: open the microphone now, then call Started (or Cancel if that fails).
-    bool SpeechEnd(int packets, bool aborted, const FollowScreen& screen, int64_t now_ms, FollowBlock* why = nullptr) {
+    // child stopped him. asked: the answer ended with a question (false when the "tts stop" said
+    // "followup": false). True: open the microphone now, then call Started (or Cancel if that fails).
+    bool SpeechEnd(int packets, bool aborted, bool asked, const FollowScreen& screen, int64_t now_ms, FollowBlock* why = nullptr) {
         const bool armed = armed_;
         armed_ = false;  // one answer, one window at most
         FollowBlock block = FollowBlock::kNone;
         if (seconds_ == 0) block = FollowBlock::kSwitchedOff;
         else if (state_ != State::kNone) block = FollowBlock::kNotIdle;
         else if (!armed) block = FollowBlock::kNotAllowed;
+        else if (!asked) block = FollowBlock::kNoQuestion;
         else if (packets < kFollowMinPackets) block = FollowBlock::kNoAnswer;
         else if (aborted) block = FollowBlock::kStopped;
         else if (chain_ >= kFollowChainMax) block = FollowBlock::kChain;
@@ -159,7 +176,7 @@ public:
 
     // A few times a second while a window is up.
     //   following: the application still has this follow-up in hand (it has not been answered, promoted, or shut).
-    //   mic_open: the speaker has finished and the microphone is open.
+    //   mic_open: the speaker has finished and the microphone is recording (FollowCapturing).
     //   voice: the firmware's voice detector hears a voice now.
     // kClose: stop listening now.
     Do Tick(int64_t now_ms, bool following, bool mic_open, bool voice, const FollowScreen& screen) {
@@ -210,7 +227,7 @@ public:
 
     // A window is up: waiting for the speaker to finish, or open.
     bool up() const { return state_ != State::kNone; }
-    // The microphone is open in a window: the listening mark shows.
+    // The microphone is recording in a window: the listening mark shows. Never before, and never after.
     bool open() const { return state_ == State::kOpen; }
     // A window is up and no voice has been heard in it. An empty window does not count as use: it does not
     // restart the minute before the screen dims, and does not keep the Mini switched on.

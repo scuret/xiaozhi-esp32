@@ -85,6 +85,7 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        captured_frames_.fetch_add(1);
         if (voice_tap_) {
             voice_tap_(data.data(), data.size(), voice_detected_);  // Mini Taco: voice interrupt
         }
@@ -754,6 +755,12 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
         return;  // ears off
     }
+    // Mini Taco: the engine forgets "speech" when it stops, and only tells of a change, so what is remembered here
+    // must be forgotten with it. Left at "speech" it made a follow-up window believe it had heard a voice. While
+    // the engine runs it is left alone: the two must not disagree.
+    if (!enable || !IsAudioProcessorRunning()) {
+        voice_detected_ = false;
+    }
     if (enable) {
         if (!InitializeAudioEngine()) {
             return;
@@ -816,6 +823,10 @@ void AudioService::EnableDeviceAec(bool enable) {
     } else {
         ESP_LOGI(TAG, "Deferring AEC change until the audio engine is initialized");
     }
+}
+
+bool AudioService::IsDeviceAecRunning() const {
+    return audio_engine_initialized_ && audio_engine_->IsDeviceAecRunning();
 }
 
 void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }

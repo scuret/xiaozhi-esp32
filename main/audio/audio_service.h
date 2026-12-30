@@ -125,6 +125,11 @@ public:
     std::vector<std::string> GetWakeWords() const;
     std::string GetWakeWordModelName() const;
     bool IsVoiceDetected() const { return voice_detected_; }
+    // Mini Taco: how many 60 ms frames of microphone sound the audio engine has handed over since start-up. It
+    // only moves while the microphone is really recording.
+    uint32_t captured_frames() const { return captured_frames_.load(); }
+    // Mini Taco: the echo canceller is switched on in the audio engine and the engine is running.
+    bool IsDeviceAecRunning() const;
     bool IsIdle();
     bool IsPlaybackIdle();
     bool IsWakeWordRunning() const {
@@ -210,6 +215,7 @@ private:
 
     bool audio_engine_initialized_ = false;
     bool voice_detected_ = false;
+    std::atomic<uint32_t> captured_frames_{0};
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

@@ -140,11 +140,13 @@ public:
      * seconds. The board decides (mini_follow_logic.h); this is the part that needs the line and the microphone.
      *   start: "tts start" arrived. allowed is false when it said "followup": false. Main task.
      *   end:   "tts stop" arrived and the device is back at idle. packets is how many packets of sound the answer
-     *          held, and aborted says the child stopped it. Main task, after the idle state has been shown.
+     *          held, and aborted says the child stopped it. asked is false when the "tts stop" said
+     *          "followup": false: the answer did not end with a question, so no window opens. Main task, after
+     *          the idle state has been shown.
      */
     struct SpeechHooks {
         std::function<void(bool allowed)> start;
-        std::function<void(int packets, bool aborted)> end;
+        std::function<void(int packets, bool aborted, bool asked)> end;
     };
     void SetSpeechHooks(SpeechHooks hooks) { speech_hooks_ = std::move(hooks); }
     // Main task. Opens the microphone for a follow-up: listening, with "followup": true on the listen start, once
@@ -153,9 +155,14 @@ public:
     // Any task. A tap or a button during a follow-up makes it an ordinary question: the server hears
     // "listen stop" and a plain "listen start", and the microphone stays open.
     void PromoteFollowUp();
-    // Any task. A follow-up is in hand, and its microphone is open.
+    // Any task. A follow-up is in hand, and its "listen start" has been sent with the microphone opened.
     bool FollowUpActive() const { return followup_.load(); }
     bool FollowUpMicOpen() const { return followup_open_.load(); }
+    // Any task. How many 60 ms frames of microphone sound have really been captured since that moment. The
+    // listening mark is lit from this, so it shows only while the microphone is recording.
+    uint32_t FollowUpFrames() const {
+        return followup_open_.load() ? audio_service_.captured_frames() - followup_frames_at_open_.load() : 0;
+    }
     /**
      * Mini Taco: voice interrupt. On a board with an echo reference the microphone can stay open while Taco talks,
      * with the echo canceller on. The cleaned sound is shown to the board and sent nowhere. When the board says a
@@ -222,6 +229,7 @@ private:
     SpeechHooks speech_hooks_;
     std::atomic<bool> followup_{false};
     std::atomic<bool> followup_open_{false};
+    std::atomic<uint32_t> followup_frames_at_open_{0};
     std::atomic<int> speech_packets_{0};
     // Mini Taco: voice interrupt and live calls. barge_want_: the board allowed it for the speech that is starting.
     // barge_armed_: the microphone is open and being looked at. mini_aec_on_: this code switched the echo
@@ -229,6 +237,9 @@ private:
     BargeHooks barge_hooks_;
     bool barge_want_ = false;
     bool mini_aec_on_ = false;
+    // The microphone was left running through an answer, so the listening state that follows does not open it and
+    // must send its own "listen start" (a button held while he talks).
+    bool mic_kept_open_ = false;
     std::atomic<bool> barge_armed_{false};
     std::atomic<bool> barge_fired_{false};
     std::atomic<bool> live_call_{false};

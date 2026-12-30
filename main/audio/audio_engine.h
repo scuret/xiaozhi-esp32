@@ -21,6 +21,8 @@ public:
     virtual void EnableWakeWordDetection(bool enable) = 0;
     virtual void EnableVoiceProcessing(bool enable) = 0;
     virtual void EnableDeviceAec(bool enable) = 0;
+    // Mini Taco: the echo canceller is really switched on and being fed. An engine without one says no.
+    virtual bool IsDeviceAecRunning() const { return false; }
 
     virtual bool HasWakeWord() const = 0;
     virtual bool IsWakeWordDetectionEnabled() const = 0;

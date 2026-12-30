@@ -891,6 +891,11 @@ protected:
     mini::BargeIn barge_;         // guarded by barge_mutex_
     mini::BargeGuard barge_guard_;  // guarded by barge_mutex_
     bool speech_answer_ = false;  // main task
+    // For the note to the server after each answer (main task, except barge_aec_, which the audio task writes).
+    bool barge_asked_ = false;        // the application asked whether this speech may be stopped by voice
+    bool barge_was_armed_ = false;    // and the answer was yes
+    const char* barge_why_ = "";      // the one word for why not
+    std::atomic<bool> barge_aec_{false};  // the echo canceller was running at the last frame looked at
     std::atomic<int> lift_unused_{0};
     std::atomic<bool> lift_lit_{false};
     // Mini Taco: Find my Taco.
@@ -960,21 +965,40 @@ protected:
         }
         std::lock_guard<std::mutex> lock(barge_mutex_);
         block.locked = barge_guard_.locked();
+        barge_asked_ = true;
+        barge_aec_ = false;
         if (const char* why = mini::WhyNoBarge(block)) {
             if (!block.no_echo_cancel && !block.setting_off && !block.marked) {
                 ESP_LOGI(TAG, "voice interrupt: not for this answer (%s)", why);
             }
+            barge_was_armed_ = false;
+            barge_why_ = mini::WhyNoBargeWord(block);
             barge_.Stop();
             return false;
         }
+        barge_was_armed_ = true;
+        barge_why_ = "";
         barge_.Start(NowMs());
         return true;
+    }
+    // Main task, barge_mutex_ held. Tells the server what was measured during the answer that just ended or was
+    // stopped: numbers and one fixed word, never sound (mini::BargeNoteJson). One try on a real board then shows
+    // whether the interrupt was armed, how loud a voice was against his own, and which number is in the way.
+    void SendBargeNote() {
+        // Not asked at all: the application had the ears off or a live call on.
+        const bool armed = barge_asked_ && barge_was_armed_;
+        const std::string json = mini::BargeNoteJson(barge_, armed, barge_asked_ ? barge_why_ : "ears", barge_aec_.load());
+        barge_asked_ = false;
+        if (cJSON* params = cJSON_Parse(json.c_str())) {
+            SendNote("notifications/interrupt", params);
+        }
     }
     // Audio task, for each 60 ms of cleaned microphone sound while he talks. Levels only: no sound is kept.
     bool BargeHear(const int16_t* pcm, size_t samples, bool vad) {
         const int64_t now = NowMs();
         const float mic_db = mini::LevelDb(pcm, samples, 2);
         const float play_db = MiniPlayLevel::Now(now);
+        barge_aec_ = Application::GetInstance().GetAudioService().IsDeviceAecRunning();
         std::lock_guard<std::mutex> lock(barge_mutex_);
         return barge_.Feed(now, static_cast<int>(samples / 16), mic_db, play_db, vad);
     }
@@ -985,6 +1009,7 @@ protected:
             barge_guard_.Fired();
             ESP_LOGI(TAG, "voice interrupt: a voice stopped him (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
                      barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
+            SendBargeNote();
         }
         MarkBusy();
     }
@@ -1028,7 +1053,7 @@ protected:
         return s;
     }
     // Main task. "tts stop" arrived and the Mini is back at rest: open the window, or say in the log why not.
-    void OnSpeechEnd(int packets, bool aborted) {
+    void OnSpeechEnd(int packets, bool aborted, bool asked) {
         auto& app = Application::GetInstance();
         {
             // Voice interrupt: what was learned in this answer, for tuning from the log, and whether the last
@@ -1038,6 +1063,11 @@ protected:
                 ESP_LOGI(TAG, "voice interrupt: not needed (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
                          barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
                 barge_.Stop();
+            }
+            // An answer on a board that can be interrupted: the server is told what was measured, armed or not.
+            // A line that is not an answer (the hmm, a notice) says nothing.
+            if (mini_layout::kHasEchoCancel && speech_answer_ && packets >= mini::kFollowMinPackets) {
+                SendBargeNote();
             }
             const bool was_locked = barge_guard_.locked();
             barge_guard_.SpeechEnded(speech_answer_, packets);
@@ -1052,7 +1082,7 @@ protected:
             mini::FollowScreen screen = FollowScreenNow(app.GetDeviceState() != kDeviceStateIdle);
             screen.line_closed = !app.LineOpen();
             std::lock_guard<std::mutex> follow_lock(follow_mutex_);
-            open = follow_.SpeechEnd(packets, aborted, screen, NowMs(), &why);
+            open = follow_.SpeechEnd(packets, aborted, asked, screen, NowMs(), &why);
         }
         if (!open) {
             if (follow_seconds_ > 0) {
@@ -1086,7 +1116,9 @@ protected:
                 return false;
             }
             const bool was_empty = follow_.empty();
-            what = follow_.Tick(NowMs(), app.FollowUpActive(), app.FollowUpMicOpen(),
+            // The ring follows the microphone: "open" only once sound has really been captured for this window.
+            const bool capturing = mini::FollowCapturing(app.FollowUpMicOpen(), app.FollowUpFrames(), 0);
+            what = follow_.Tick(NowMs(), app.FollowUpActive(), capturing,
                                 app.GetAudioService().IsVoiceDetected(), FollowScreenNow(false));
             open = follow_.open();
             // The tick that closes an empty window is still not use: the Mini is "listening" until the main task
@@ -2183,6 +2215,57 @@ protected:
         SendNote("notifications/card", params);
     }
 
+    // Its own function, so its many properties do not sit in InitializeTools' stack frame.
+    __attribute__((noinline)) void AddInterruptTool(McpServer& mcp_server) {
+        // The numbers are the server's to tune without a new build. Each has a wide range here and is brought
+        // inside its own in mini::BargeTuned. They are not kept: the server sends them each time it connects.
+        const mini::BargeTuning d;
+        const struct { const char* name; int start, lo, hi; } numbers[] = {
+            {"min_db", d.min_db, -200, 200}, {"over_db", d.over_db, -200, 200},
+            {"sustain_ms", d.sustain_ms, 0, 100000}, {"gap_ms", d.gap_ms, 0, 100000}, {"settle_ms", d.settle_ms, 0, 100000},
+            {"leak_start_db", d.leak_start_db, -200, 200}, {"leak_rise", d.leak_rise, -200, 200},
+            {"leak_fall", d.leak_fall, -200, 200}, {"leak_floor_db", d.leak_floor_db, -200, 200},
+        };
+        // Added one at a time: ten properties built in one expression need more stack than a function may have.
+        PropertyList list;
+        list.AddProperty(Property("on", kPropertyTypeBoolean));
+        for (const auto& n : numbers) {
+            list.AddProperty(Property(n.name, kPropertyTypeInteger, n.start, n.lo, n.hi));
+        }
+        list.AddProperty(Property("vad", kPropertyTypeBoolean, d.need_vad));
+        mcp_server.AddTool("self.interrupt.set",
+            "Switch voice interrupt on or off: while Taco talks the Mini listens, and a child who starts talking "
+            "stops him. on is kept across restarts. The other numbers tune the decision until the next restart: "
+            "min_db and over_db (how loud a voice must be, and how far above Taco's own leftover voice), "
+            "sustain_ms and gap_ms (how long, and the longest gap), settle_ms, vad (the voice detector must agree), "
+            "leak_start_db, leak_rise, leak_fall, leak_floor_db. One left out goes back to its starting value.",
+            list,
+            [this](const PropertyList& properties) {
+                bool on = properties["on"].value<bool>();
+                if (interrupt_on_.exchange(on) != on) {
+                    Settings("charm", true).SetBool("interrupt", on);
+                    ESP_LOGI(TAG, "voice interrupt %s", on ? "on" : "off");
+                }
+                mini::BargeTuning t;
+                t.min_db = properties["min_db"].value<int>();
+                t.over_db = properties["over_db"].value<int>();
+                t.sustain_ms = properties["sustain_ms"].value<int>();
+                t.gap_ms = properties["gap_ms"].value<int>();
+                t.settle_ms = properties["settle_ms"].value<int>();
+                t.need_vad = properties["vad"].value<bool>();
+                t.leak_start_db = properties["leak_start_db"].value<int>();
+                t.leak_rise = properties["leak_rise"].value<int>();
+                t.leak_fall = properties["leak_fall"].value<int>();
+                t.leak_floor_db = properties["leak_floor_db"].value<int>();
+                std::lock_guard<std::mutex> lock(barge_mutex_);
+                barge_.Tune(t);
+                const mini::BargeTuning& u = barge_.tuning();
+                ESP_LOGI(TAG, "voice interrupt numbers: min %d dB, over %d dB, sustain %d ms, gap %d ms, settle %d ms, vad %d, leak start %d rise %d fall %d floor %d",
+                         u.min_db, u.over_db, u.sustain_ms, u.gap_ms, u.settle_ms, u.need_vad ? 1 : 0, u.leak_start_db, u.leak_rise, u.leak_fall, u.leak_floor_db);
+                return true;
+            });
+    }
+
     // Takes params.
     void SendNote(const char* method, cJSON* params) {
         cJSON* note = cJSON_CreateObject();
@@ -2692,18 +2775,7 @@ protected:
                     }
                     return true;
                 });
-            mcp_server.AddTool("self.interrupt.set",
-                "Switch voice interrupt on or off: while Taco talks the Mini listens, and a child who starts talking "
-                "stops him. Kept across restarts.",
-                PropertyList({Property("on", kPropertyTypeBoolean)}),
-                [this](const PropertyList& properties) {
-                    bool on = properties["on"].value<bool>();
-                    if (interrupt_on_.exchange(on) != on) {
-                        Settings("charm", true).SetBool("interrupt", on);
-                        ESP_LOGI(TAG, "voice interrupt %s", on ? "on" : "off");
-                    }
-                    return true;
-                });
+            AddInterruptTool(mcp_server);
         }
         mcp_server.AddTool("self.walkie.close",
             "The call is over. why is ended, declined, no_answer, busy, unavailable, time_up, or limit. True even when no such call shows.",
@@ -2768,7 +2840,7 @@ protected:
                 std::lock_guard<std::mutex> lock(follow_mutex_);
                 follow_.SpeechStart(allowed);
             },
-            .end = [this](int packets, bool aborted) { OnSpeechEnd(packets, aborted); },
+            .end = [this](int packets, bool aborted, bool asked) { OnSpeechEnd(packets, aborted, asked); },
         });
         if (mini_layout::kHasEchoCancel) {
             Application::GetInstance().SetBargeHooks({
