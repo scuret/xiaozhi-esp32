@@ -207,6 +207,10 @@ public:
         bool wake = false;     // light the screen
         bool nudge = false;    // the ears are off: show why nothing happened
         bool changed = false;  // the screen is out of date
+        // A live call (both ways at once). live_on: open the microphone with echo cancelling, and keep it open.
+        // live_off: shut it. mute: 1 stops this side's sound going out while the button is held, 0 lets it go again.
+        bool live_on = false, live_off = false;
+        int mute = -1;
     };
 
     // ---- The server's five tools. Each is safe to call twice. ----
@@ -249,8 +253,35 @@ public:
             start_ms_ = now_ms;
             floor_ = WalkieFloor::kNone;
             talking_ = answered_ = false;
+            live_ = muted_ = false;
             hint_until_ms_ = 0;
             out.wake = out.changed = true;
+        }
+        return out;
+    }
+    // The open call becomes live: both microphones open and both speakers playing, with echo cancelling on each
+    // Mini. Only the server asks, and only when both Minis can. on false takes it back to one side at a time.
+    //   can_cancel: this board has an echo reference.   ears_on: the "ears off" switch allows the microphone.
+    // An error changes nothing, and the server then keeps the call one side at a time. Safe to call twice.
+    Do Live(const std::string& id, bool on, bool can_cancel, bool ears_on) {
+        Do out;
+        if (state_ != WalkieState::kOpen || id != id_) {
+            out.error = id == ended_id_ ? kOver : kNoCall;
+        } else if (on && !can_cancel) {
+            out.error = "This Mini has no echo cancelling.";
+        } else if (on && !ears_on) {
+            out.error = "The ears are off.";
+        } else if (on != live_) {
+            if (talking_) {
+                StopTalking(&out);  // a held talk ends first, so the server hears "talk_stop" before the live sound
+            }
+            live_ = on;
+            muted_ = false;
+            floor_ = WalkieFloor::kNone;
+            hint_until_ms_ = 0;
+            out.live_on = on;
+            out.live_off = !on;
+            out.changed = true;
         }
         return out;
     }
@@ -265,6 +296,9 @@ public:
         if (state_ != WalkieState::kOpen || id != id_) {
             out.error = id == ended_id_ ? kOver : kNoCall;
             return out;
+        }
+        if (live_) {
+            return out;  // a live call has no floor: both talk
         }
         out.changed = floor != floor_;
         floor_ = floor;
@@ -328,6 +362,15 @@ public:
         if (state_ != WalkieState::kOpen || talking_) {
             return out;
         }
+        if (live_) {
+            // In a live call the big button is the other way round: hold it to stop your own sound going out.
+            if (!muted_) {
+                muted_ = true;
+                out.mute = 1;
+                out.changed = true;
+            }
+            return out;
+        }
         if (!ears_on) {
             out.nudge = true;
         } else if (picture() == WalkiePicture::kThem) {
@@ -345,6 +388,12 @@ public:
     // The button was let go.
     Do TalkUp() {
         Do out;
+        if (live_ && muted_) {
+            muted_ = false;
+            out.mute = 0;
+            out.changed = true;
+            return out;
+        }
         if (talking_) {
             StopTalking(&out);
         }
@@ -355,6 +404,10 @@ public:
     Do Playing(bool playing) {
         Do out;
         if (playing == playing_) {
+            return out;
+        }
+        if (live_) {
+            playing_ = playing;  // in a live call the friend's voice plays the whole time, and shuts nothing
             return out;
         }
         playing_ = playing;
@@ -443,9 +496,14 @@ public:
     const std::string& name() const { return name_; }
     WalkieFloor floor() const { return floor_; }
     bool talking() const { return talking_; }
+    // The open call is live: both ways at once. muted: the button is held, and this side's sound is not sent.
+    bool live() const { return state_ == WalkieState::kOpen && live_; }
+    bool muted() const { return live() && muted_; }
     bool answered() const { return answered_; }
     WalkieWhy why() const { return why_; }
     WalkiePicture picture() const {
+        // Live: the lit microphone for as long as this side's microphone is open, and the speaker while it is held shut.
+        if (live()) return muted_ ? WalkiePicture::kThem : WalkiePicture::kMe;
         if (floor_ == WalkieFloor::kThem || playing_) return WalkiePicture::kThem;
         return talking_ ? WalkiePicture::kMe : WalkiePicture::kNone;
     }
@@ -465,6 +523,7 @@ public:
     // The small line on the call screen, under the big button.
     std::string FloorLine(int64_t now_ms) const {
         if (state_ != WalkieState::kOpen) return "";
+        if (live_) return muted_ ? "Muted. Let go to talk" : "Live call. Hold to mute";
         if (waiting(now_ms)) return "Wait for " + name_;
         switch (picture()) {
             case WalkiePicture::kThem: return name_ + " is talking";
@@ -494,6 +553,7 @@ private:
         start_ms_ = now_ms;
         floor_ = WalkieFloor::kNone;
         talking_ = answered_ = playing_ = false;
+        live_ = muted_ = false;
         hint_until_ms_ = 0;
     }
     void StopTalking(Do* out) {
@@ -508,6 +568,7 @@ private:
             talking_ = false;
             out->mic_close = true;
         }
+        EndLive(out);
         ended_id_ = id_;
         why_ = why;
         state_ = WalkieState::kClosing;
@@ -521,6 +582,7 @@ private:
             talking_ = false;
             out->mic_close = true;
         }
+        EndLive(out);
         if (active()) {
             ended_id_ = id_;
         }
@@ -529,11 +591,19 @@ private:
         out->changed = true;
     }
 
+    // The call is going: a live microphone is shut with it.
+    void EndLive(Do* out) {
+        if (live_) {
+            live_ = muted_ = false;
+            out->live_off = true;
+        }
+    }
+
     WalkieState state_ = WalkieState::kIdle;
     WalkieFloor floor_ = WalkieFloor::kNone;
     WalkieWhy why_ = WalkieWhy::kEnded;
     std::string id_, name_, ended_id_;
-    bool talking_ = false, answered_ = false, playing_ = false;
+    bool talking_ = false, answered_ = false, playing_ = false, live_ = false, muted_ = false;
     int64_t start_ms_ = 0, answered_ms_ = 0, next_chime_ms_ = 0, close_until_ms_ = 0, hint_until_ms_ = 0;
 };
 

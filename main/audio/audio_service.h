@@ -144,6 +144,11 @@ public:
     void BlockInput(bool block);
     bool input_blocked() const { return input_blocked_.load(); }
     void EnableDeviceAec(bool enable);
+    // Mini Taco: voice interrupt. Every frame of cleaned microphone sound (60 ms, 16 kHz, one channel) is shown to
+    // this first, on the audio task, with what the voice detector says. Set once, before the service starts.
+    void SetVoiceTap(std::function<void(const int16_t* pcm, size_t samples, bool vad)> tap) { voice_tap_ = std::move(tap); }
+    // Mini Taco: keeps the newest `keep` packets waiting to be sent and drops the rest. Returns how many it dropped.
+    size_t TrimSendQueue(size_t keep);
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
@@ -214,6 +219,8 @@ private:
     std::atomic<bool> audio_input_need_warmup_{false};
     // Mini Taco: "ears off". While set, nothing here opens the microphone.
     std::atomic<bool> input_blocked_{false};
+    // Mini Taco: voice interrupt.
+    std::function<void(const int16_t* pcm, size_t samples, bool vad)> voice_tap_;
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

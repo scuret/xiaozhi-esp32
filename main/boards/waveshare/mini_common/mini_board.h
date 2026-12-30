@@ -39,6 +39,7 @@
 #include "mini_timer.h"
 #include "mini_mute.h"
 #include "mini_walkie.h"
+#include "mini_barge_logic.h"
 #include "mini_logic.h"
 #include "assets/lang_config.h"
 
@@ -761,6 +762,28 @@ static_assert(ESP_RST_POWERON == 1 && ESP_RST_SW == 3 && ESP_RST_PANIC == 4 && E
               ESP_RST_TASK_WDT == 6 && ESP_RST_WDT == 7 && ESP_RST_DEEPSLEEP == 8 && ESP_RST_BROWNOUT == 9,
               "esp_reset_reason_t changed: update mini::ResetReasonName");
 
+// Mini Taco: how loud the speaker is being driven right now, for the voice interrupt (mini_barge_logic.h). The
+// board's codec class gives it the sound on its way out, and the audio task asks.
+class MiniPlayLevel {
+public:
+    // The codec's output task.
+    static void Hear(const int16_t* pcm, size_t samples) {
+        const float db = mini::LevelDb(pcm, samples, 4);  // every fourth sample is plenty for a level
+        const int64_t now = esp_timer_get_time() / 1000;
+        std::lock_guard<std::mutex> lock(Mutex());
+        Hold().Feed(db, now);
+    }
+    // Any task.
+    static float Now(int64_t now_ms) {
+        std::lock_guard<std::mutex> lock(Mutex());
+        return Hold().Now(now_ms);
+    }
+
+private:
+    static std::mutex& Mutex() { static std::mutex m; return m; }
+    static mini::LevelHold& Hold() { static mini::LevelHold h; return h; }
+};
+
 class MiniTacoBoard : public WifiBoard {
 protected:
     i2c_master_bus_handle_t i2c_bus_;
@@ -861,6 +884,13 @@ protected:
     // lift_unused_: lifts in a row that lit the screen with no touch or button after them. lift_lit_: the screen
     // was last lit by a lift, and nobody has touched the Mini since.
     std::atomic<bool> lift_on_{true};
+    // Mini Taco: voice interrupt (mini_barge_logic.h). Only on a board with echo cancelling. Kept in the settings
+    // store ("interrupt"), on unless switched off. speech_answer_: the speech in hand is an ordinary answer.
+    std::atomic<bool> interrupt_on_{true};
+    std::mutex barge_mutex_;
+    mini::BargeIn barge_;         // guarded by barge_mutex_
+    mini::BargeGuard barge_guard_;  // guarded by barge_mutex_
+    bool speech_answer_ = false;  // main task
     std::atomic<int> lift_unused_{0};
     std::atomic<bool> lift_lit_{false};
     // Mini Taco: Find my Taco.
@@ -901,6 +931,62 @@ protected:
     void HandUsed() {
         lift_unused_ = 0;
         lift_lit_ = false;
+        std::lock_guard<std::mutex> lock(barge_mutex_);
+        barge_guard_.Touch();  // someone is really there: voice interrupt may be tried again
+    }
+
+    // ---- Voice interrupt ----
+    // Main task, as an answer starts. True: the microphone stays open while he talks, and a child's voice may
+    // stop him. The first thing in the way is the reason in the log.
+    bool BargeMay(bool answer) {
+        mini::BargeBlock block;
+        block.no_echo_cancel = !mini_layout::kHasEchoCancel;
+        block.setting_off = !interrupt_on_;
+        block.marked = !answer;
+        block.ears_off = muted_;
+        block.off = off_;
+        block.chirp = chirping_;
+        block.face_down = face_down_;
+        if (!block.no_echo_cancel && !block.setting_off && !block.marked) {
+            DisplayLockGuard lock(display_);
+            block.alarm = alarm_.showing();
+            auto& timer = display_->timer();
+            block.timer_up = timer.chiming() || timer.done();
+            block.game = display_->game().showing();
+            block.call = display_->walkie().active() || display_->walkie().showing();
+            block.bedtime = display_->bedtime();
+            block.card = display_->cards().Showing();
+            block.wifi = display_->wifi().IsOpen();
+        }
+        std::lock_guard<std::mutex> lock(barge_mutex_);
+        block.locked = barge_guard_.locked();
+        if (const char* why = mini::WhyNoBarge(block)) {
+            if (!block.no_echo_cancel && !block.setting_off && !block.marked) {
+                ESP_LOGI(TAG, "voice interrupt: not for this answer (%s)", why);
+            }
+            barge_.Stop();
+            return false;
+        }
+        barge_.Start(NowMs());
+        return true;
+    }
+    // Audio task, for each 60 ms of cleaned microphone sound while he talks. Levels only: no sound is kept.
+    bool BargeHear(const int16_t* pcm, size_t samples, bool vad) {
+        const int64_t now = NowMs();
+        const float mic_db = mini::LevelDb(pcm, samples, 2);
+        const float play_db = MiniPlayLevel::Now(now);
+        std::lock_guard<std::mutex> lock(barge_mutex_);
+        return barge_.Feed(now, static_cast<int>(samples / 16), mic_db, play_db, vad);
+    }
+    // Main task. He was stopped by a voice and the Mini is listening.
+    void BargeFired() {
+        {
+            std::lock_guard<std::mutex> lock(barge_mutex_);
+            barge_guard_.Fired();
+            ESP_LOGI(TAG, "voice interrupt: a voice stopped him (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
+                     barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
+        }
+        MarkBusy();
     }
 
     // LVGL task, display lock held. The motion chip saw a lift. A dim or dark screen lights, as it does for a
@@ -944,6 +1030,21 @@ protected:
     // Main task. "tts stop" arrived and the Mini is back at rest: open the window, or say in the log why not.
     void OnSpeechEnd(int packets, bool aborted) {
         auto& app = Application::GetInstance();
+        {
+            // Voice interrupt: what was learned in this answer, for tuning from the log, and whether the last
+            // interrupt held any words.
+            std::lock_guard<std::mutex> barge_lock(barge_mutex_);
+            if (barge_.armed()) {
+                ESP_LOGI(TAG, "voice interrupt: not needed (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
+                         barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
+                barge_.Stop();
+            }
+            const bool was_locked = barge_guard_.locked();
+            barge_guard_.SpeechEnded(speech_answer_, packets);
+            if (barge_guard_.locked() && !was_locked) {
+                ESP_LOGI(TAG, "voice interrupt: two in a row held no words. Off until the Mini is touched.");
+            }
+        }
         mini::FollowBlock why = mini::FollowBlock::kNone;
         bool open;
         {
@@ -2165,6 +2266,13 @@ protected:
                 SendNote("notifications/walkie", params);
             },
             .mic = [this](bool open) { WalkieMic(open); },
+            // A live call: the application keeps the microphone open under the echo canceller while the friend's
+            // voice plays, and holds its sound back while the big button is held.
+            .live = [this](bool on) {
+                if (on) MarkBusy();
+                Application::GetInstance().SetLiveCall(on);
+            },
+            .live_mute = [](bool muted) { Application::GetInstance().SetLiveMuted(muted); },
             // The ring is the chime the timer uses, at the volume in use, and never over a voice.
             .chime = []() {
                 Application::GetInstance().Schedule([]() {
@@ -2570,6 +2678,33 @@ protected:
                 }
                 return true;
             });
+        // Mini Taco: only a board with echo cancelling has these two tools, and that is how the server knows what
+        // this Mini can do.
+        if (mini_layout::kHasEchoCancel) {
+            mcp_server.AddTool("self.walkie.live",
+                "Make the open call live, both ways at once, with echo cancelling (on false: one side at a time again). "
+                "Only when both Minis have this tool. An error when the ears are off or no such call is open.",
+                PropertyList({Property("id", kPropertyTypeString), Property("on", kPropertyTypeBoolean, true)}),
+                [this](const PropertyList& properties) -> ToolResult {
+                    if (const char* why = display_->walkie().Live(properties["id"].value<std::string>(),
+                                                                  properties["on"].value<bool>(), mini_layout::kHasEchoCancel)) {
+                        return std::unexpected(std::string(why));
+                    }
+                    return true;
+                });
+            mcp_server.AddTool("self.interrupt.set",
+                "Switch voice interrupt on or off: while Taco talks the Mini listens, and a child who starts talking "
+                "stops him. Kept across restarts.",
+                PropertyList({Property("on", kPropertyTypeBoolean)}),
+                [this](const PropertyList& properties) {
+                    bool on = properties["on"].value<bool>();
+                    if (interrupt_on_.exchange(on) != on) {
+                        Settings("charm", true).SetBool("interrupt", on);
+                        ESP_LOGI(TAG, "voice interrupt %s", on ? "on" : "off");
+                    }
+                    return true;
+                });
+        }
         mcp_server.AddTool("self.walkie.close",
             "The call is over. why is ended, declined, no_answer, busy, unavailable, time_up, or limit. True even when no such call shows.",
             PropertyList({Property("id", kPropertyTypeString), Property("why", kPropertyTypeString, std::string("ended"))}),
@@ -2619,6 +2754,7 @@ protected:
             SetFollowSeconds(settings.GetInt("followup", 0), false);
             lift_on_ = settings.GetBool("lift", true);
             motion_.SetLift(lift_on_);
+            interrupt_on_ = settings.GetBool("interrupt", true);
             // Ears off survives a restart. The microphone is shut here, before anything can listen.
             if (settings.GetBool("muted", false)) {
                 muted_ = true;
@@ -2628,11 +2764,20 @@ protected:
         }
         Application::GetInstance().SetSpeechHooks({
             .start = [this](bool allowed) {
+                speech_answer_ = allowed;
                 std::lock_guard<std::mutex> lock(follow_mutex_);
                 follow_.SpeechStart(allowed);
             },
             .end = [this](int packets, bool aborted) { OnSpeechEnd(packets, aborted); },
         });
+        if (mini_layout::kHasEchoCancel) {
+            Application::GetInstance().SetBargeHooks({
+                .may = [this](bool answer) { return BargeMay(answer); },
+                .hear = [this](const int16_t* pcm, size_t samples, bool vad) { return BargeHear(pcm, samples, vad); },
+                .fired = [this]() { BargeFired(); },
+                .keep_packets = mini::kBargeKeepPackets,
+            });
+        }
         ESP_LOGI(TAG, "start number %d, after: %s", boots_, mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
             display_->wifi().OnConnectFailed(ssid, reason, chosen);
@@ -2700,6 +2845,10 @@ public:
         // The follow-up window's length in seconds (0 is off), and pick up to wake.
         cJSON_AddNumberToObject(root, "followup_s", follow_seconds_.load());
         cJSON_AddBoolToObject(root, "wake_on_lift", lift_on_.load());
+        // Voice interrupt, on a board that can do it. A board that cannot says nothing.
+        if (mini_layout::kHasEchoCancel) {
+            cJSON_AddBoolToObject(root, "interrupt", interrupt_on_.load());
+        }
         {
             std::string timer_id;
             int left_s = 0;
@@ -2818,6 +2967,14 @@ public:
             cJSON_AddNumberToObject(health, "temp_c", static_cast<int>(celsius * 10 + (celsius < 0 ? -0.5f : 0.5f)) / 10.0);
         } else {
             cJSON_AddNullToObject(health, "temp_c");
+        }
+        // The motion chip's reading, so a wrong mounting shows on the admin page (mini::MotionHealth).
+        {
+            char motion_json[256];
+            mini::MotionHealthJson(motion_.Health(), motion_json, sizeof(motion_json));
+            if (cJSON* motion = cJSON_Parse(motion_json)) {
+                cJSON_AddItemToObject(health, "motion", motion);
+            }
         }
 
         char* text = cJSON_PrintUnformatted(root);

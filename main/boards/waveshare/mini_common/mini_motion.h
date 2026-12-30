@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 
 #include <driver/i2c_master.h>
 #include <lvgl.h>
@@ -46,10 +47,14 @@ public:
     // LVGL task. How the Mini is tipped, for the tilt games, as two angles in degrees (mini::MotionSense::Tilt):
     // right is the roll (the right edge lower), down is the pitch (0 on its back, 90 upright). False when not known.
     bool Tilt(float* right, float* down) const { return working() && sense_.Tilt(right, down); }
+    // Any thread. The latest reading, for the health report. With shake and tilt play and pick up to wake both
+    // off, the chip is still read about once a second so this stays true.
+    mini::MotionHealth Health();
 
 private:
     static constexpr uint32_t kTickMs = 50;
     static constexpr int kMaxErrors = 20;
+    static constexpr int kHealthTicks = 20;  // with everything off, one reading in this many ticks
 
     void Tick();
 
@@ -64,6 +69,11 @@ private:
     std::atomic<bool> enabled_{true};
     std::atomic<bool> game_{false};
     std::atomic<bool> lift_on_{false};
+    int idle_ticks_ = 0;
+    int lean_ = 0;
+    void Note(bool sense_down);   // LVGL task: copies the reading into health_
+    std::mutex health_mutex_;
+    mini::MotionHealth health_;   // guarded by health_mutex_
 };
 
 #endif

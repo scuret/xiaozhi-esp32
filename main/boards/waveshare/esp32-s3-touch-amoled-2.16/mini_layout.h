@@ -35,6 +35,10 @@
 
 namespace mini_layout {
 
+// Echo cancelling. This board's second codec chip records what the speaker is sent, so the child can stop Taco
+// by talking, and a call between two such Minis is live both ways (../mini_common/mini_barge_logic.h).
+constexpr bool kHasEchoCancel = true;
+
 // The third button, marked IO18, is the volume. BOOT is only for talking.
 constexpr bool kHasVolumeButton = true;
 

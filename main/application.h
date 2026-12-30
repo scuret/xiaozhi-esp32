@@ -156,6 +156,35 @@ public:
     // Any task. A follow-up is in hand, and its microphone is open.
     bool FollowUpActive() const { return followup_.load(); }
     bool FollowUpMicOpen() const { return followup_open_.load(); }
+    /**
+     * Mini Taco: voice interrupt. On a board with an echo reference the microphone can stay open while Taco talks,
+     * with the echo canceller on. The cleaned sound is shown to the board and sent nowhere. When the board says a
+     * child is talking, the answer stops ("abort"), the Mini listens ("listen start" with "interrupt": true), and
+     * the last moments of sound are sent first so the first word is whole. A board that sets no hooks is unchanged.
+     *   may:   "tts start" arrived. answer is false when it said "followup": false or "interrupt": false. True: this
+     *          speech may be stopped by voice. Main task.
+     *   hear:  one frame of cleaned microphone sound while Taco talks. True: a child is talking. Audio task.
+     *   fired: Taco was stopped and the Mini is listening. Main task.
+     *   keep_packets: how many 60 ms packets from before the decision are sent to the server.
+     */
+    struct BargeHooks {
+        std::function<bool(bool answer)> may;
+        std::function<bool(const int16_t* pcm, size_t samples, bool vad)> hear;
+        std::function<void()> fired;
+        size_t keep_packets = 10;
+    };
+    void SetBargeHooks(BargeHooks hooks) { barge_hooks_ = std::move(hooks); }
+    // Any task. The microphone is open under the echo canceller while Taco talks.
+    bool BargeArmed() const { return barge_armed_.load(); }
+    /**
+     * Mini Taco: a live walkie-talkie call, both ways at once. While on, the microphone stays open under the echo
+     * canceller for as long as the friend's voice is playing ("tts start" to "tts stop", which the server holds
+     * open for the whole call), and its sound is sent as it comes. Any task. SetLiveMuted(true) keeps the
+     * microphone's sound from being sent.
+     */
+    void SetLiveCall(bool on);
+    void SetLiveMuted(bool muted) { live_muted_ = muted; }
+    bool LiveCall() const { return live_call_.load(); }
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -194,6 +223,17 @@ private:
     std::atomic<bool> followup_{false};
     std::atomic<bool> followup_open_{false};
     std::atomic<int> speech_packets_{0};
+    // Mini Taco: voice interrupt and live calls. barge_want_: the board allowed it for the speech that is starting.
+    // barge_armed_: the microphone is open and being looked at. mini_aec_on_: this code switched the echo
+    // canceller on, and switches it off again at rest.
+    BargeHooks barge_hooks_;
+    bool barge_want_ = false;
+    bool mini_aec_on_ = false;
+    std::atomic<bool> barge_armed_{false};
+    std::atomic<bool> barge_fired_{false};
+    std::atomic<bool> live_call_{false};
+    std::atomic<bool> live_muted_{false};
+    void FireBarge();
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;

@@ -10,6 +10,10 @@
 //             under it, and a red End that is held for a moment. The big button is the picture of who has the
 //             floor: blue with a microphone (nobody: "Hold to talk"), green with a lit microphone and a beating
 //             ring (me), dark with a gold speaker and moving waves (the friend).
+//   Live:     when both Minis have echo cancelling the server makes the open call live: both talk and hear at
+//             once. The big button is then green with the lit microphone and says "Live call. Hold to mute".
+//             Held, it turns dark with the speaker, this side's sound is not sent, and the friend is still heard.
+//             End is the same red button, held for a moment.
 //   Closing:  one short kind line for about two seconds, then the taco.
 // The call screen covers the taco, so his lips never move for a friend's voice.
 // Status: builds. Never run on a board.
@@ -31,6 +35,8 @@ public:
     struct Hooks {
         std::function<void(const std::string& id, mini::WalkieEvent event)> event;  // tell the server
         std::function<void(bool open)> mic;    // open or shut the call's microphone
+        std::function<void(bool on)> live;     // a live call: the microphone open both ways, with echo cancelling
+        std::function<void(bool muted)> live_mute;  // a live call: the big button is held, send no sound
         std::function<void()> chime;           // play the ring once
         std::function<void()> attention;       // light the screen
         std::function<void()> busy;            // a finger on the call counts as use
@@ -52,6 +58,9 @@ public:
     const char* Calling(const std::string& id, const std::string& name, const mini::WalkieBlock& block);
     const char* Open(const std::string& id, const std::string& name, const mini::WalkieBlock& block);
     const char* Floor(const std::string& id, const std::string& who);
+    // The open call becomes live, both ways at once (on false: back to one side at a time). can_cancel: this board
+    // has echo cancelling. An error changes nothing.
+    const char* Live(const std::string& id, bool on, bool can_cancel);
     void Close(const std::string& id, const std::string& why);
 
     // Any task. BOOT went down or up during a call: the same as the big button.

@@ -85,6 +85,9 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        if (voice_tap_) {
+            voice_tap_(data.data(), data.size(), voice_detected_);  // Mini Taco: voice interrupt
+        }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
@@ -650,6 +653,19 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
     audio_send_queue_.pop_front();
     audio_queue_cv_.notify_all();
     return packet;
+}
+
+size_t AudioService::TrimSendQueue(size_t keep) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    size_t dropped = 0;
+    while (audio_send_queue_.size() > keep) {
+        audio_send_queue_.pop_front();
+        dropped++;
+    }
+    if (dropped != 0) {
+        audio_queue_cv_.notify_all();
+    }
+    return dropped;
 }
 
 void AudioService::EncodeWakeWord() {

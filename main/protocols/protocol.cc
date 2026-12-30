@@ -90,7 +90,7 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
     SendText(json);
 }
 
-void Protocol::SendStartListening(ListeningMode mode, bool followup) {
+void Protocol::SendStartListening(ListeningMode mode, bool followup, bool interrupt) {
     std::string message = "{\"session_id\":\"" + session_id_ + "\"";
     message += ",\"type\":\"listen\",\"state\":\"start\"";
     if (mode == kListeningModeRealtime) {
@@ -102,6 +102,9 @@ void Protocol::SendStartListening(ListeningMode mode, bool followup) {
     }
     if (followup) {
         message += ",\"followup\":true";
+    }
+    if (interrupt) {
+        message += ",\"interrupt\":true";  // Mini Taco: the child's voice stopped the answer
     }
     message += "}";
     SendText(message);

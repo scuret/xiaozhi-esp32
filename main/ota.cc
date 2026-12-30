@@ -11,6 +11,7 @@
 #include <freertos/task.h>
 #include <cJSON.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_partition.h>
 #include <esp_ota_ops.h>
 #include <esp_app_format.h>
@@ -123,6 +124,11 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     http->SetHeader("User-Agent", user_agent);
     // Mini Taco: which picture image the assets partition holds, or "none", so the server can offer another.
     http->SetHeader("Assets-Version", Assets::GetInstance().Fingerprint());
+#if CONFIG_MINI_TACO
+    // Mini Taco: why the board last started ("power_on", "panic", "watchdog", "brownout", ...), for the Health page.
+    // It is sent with the start-up question because a board that keeps crashing may never get as far as a status report.
+    http->SetHeader("Reset-Reason", mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
+#endif
     http->SetHeader("Accept-Language", Lang::CODE);
     http->SetHeader("Content-Type", "application/json");
 

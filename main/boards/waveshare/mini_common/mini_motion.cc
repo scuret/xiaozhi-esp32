@@ -58,15 +58,19 @@ void MiniMotion::Tick() {
             face_down_ = false;
             if (hooks_.face_down) hooks_.face_down(false);
         }
-        if (!lift) {
+        // With nothing to do the chip is still read now and then, for the health report only.
+        if (!lift && ++idle_ticks_ < kHealthTicks) {
             return;
         }
     }
+    idle_ticks_ = 0;
     uint8_t raw[6];
     if (!chip_.Read(kAccel, raw, sizeof(raw))) {
         if (++errors_ == kMaxErrors) {
             ESP_LOGW(TAG, "The motion chip stopped answering. Shake and tilt play is off until the next start.");
         }
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        health_.errors = errors_;
         return;
     }
     errors_ = 0;
@@ -75,11 +79,13 @@ void MiniMotion::Tick() {
     if (lift && lift_.Feed(axis(0), axis(2), axis(4), esp_timer_get_time() / 1000) && hooks_.lift) {
         hooks_.lift();
     }
-    if (!play) {
-        return;
-    }
     // touched is always false: the mounting is fixed, so touches teach it nothing.
     auto out = sense_.Feed(axis(0), axis(2), axis(4), lv_tick_get(), false);
+    lean_ = out.lean_known ? out.lean_deg : 0;
+    Note(out.face_down);
+    if (!play) {
+        return;  // read for a lift or for the health report: nothing is done with it
+    }
     if (out.face_down != face_down_) {
         face_down_ = out.face_down;
         if (hooks_.face_down) hooks_.face_down(face_down_);
@@ -90,4 +96,28 @@ void MiniMotion::Tick() {
     if (out.shake && hooks_.shake) hooks_.shake();
     if (out.pickup && hooks_.pickup) hooks_.pickup();
     if (out.lean_known && out.lean_deg != 0 && hooks_.lean) hooks_.lean(out.lean_deg);
+}
+
+// LVGL task, display lock held.
+void MiniMotion::Note(bool sense_down) {
+    float roll = 0, pitch = 0;
+    sense_.Tilt(&roll, &pitch);
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    health_.errors = errors_;
+    health_.x = sense_.gx();
+    health_.y = sense_.gy();
+    health_.z = sense_.gz();
+    health_.roll = roll;
+    health_.pitch = pitch;
+    health_.lean = lean_;
+    health_.face_down = sense_down;
+}
+
+mini::MotionHealth MiniMotion::Health() {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    mini::MotionHealth m = health_;
+    m.ok = found_ && m.errors < kMaxErrors;
+    m.up_axis = MOTION_UP_AXIS;
+    m.sign = MOTION_SCREEN_SIGN;
+    return m;
 }

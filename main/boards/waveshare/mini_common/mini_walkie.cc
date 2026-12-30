@@ -233,6 +233,17 @@ const char* MiniWalkie::Floor(const std::string& id, const std::string& who) {
     return what.error;
 }
 
+const char* MiniWalkie::Live(const std::string& id, bool on, bool can_cancel) {
+    if (display_ == nullptr) {
+        return "The Mini is not ready.";
+    }
+    DisplayLockGuard lock(display_);
+    auto what = call_.Live(id, on, can_cancel, !hooks_.ears_on || hooks_.ears_on());
+    if (what.changed) ESP_LOGI(TAG, "call %s: %s", id.c_str(), on ? "live, both ways" : "one side at a time");
+    Act(what);
+    return what.error;
+}
+
 void MiniWalkie::Close(const std::string& id, const std::string& why) {
     if (display_ == nullptr) {
         return;
@@ -295,6 +306,9 @@ void MiniWalkie::Act(const mini::Walkie::Do& what) {
         if (hooks_.event) hooks_.event(call_.id(), what.event);
     }
     if (what.mic_open && hooks_.mic) hooks_.mic(true);
+    if (what.live_off && hooks_.live) hooks_.live(false);
+    if (what.live_on && hooks_.live) hooks_.live(true);
+    if (what.mute >= 0 && hooks_.live_mute) hooks_.live_mute(what.mute == 1);
     if (what.wake && hooks_.attention) hooks_.attention();
     if (what.chime && hooks_.chime) hooks_.chime();
     if (what.nudge && hooks_.ears_nudge) hooks_.ears_nudge();

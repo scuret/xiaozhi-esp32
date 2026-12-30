@@ -13,7 +13,7 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
 - `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_follow.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all seven on a computer (628 checks).
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`, `mini_barge_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all seven on a computer (628 checks).
 - `sounds/`: three alert sounds that take the place of the stock ones in a Mini build. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes them.
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
@@ -345,3 +345,65 @@ The stock error sound (`exclamation`), server alert sound (`vibration`), and low
 12. Switch the bedtime look on, let the screen dim, and lift it: it stays dim. Hold PWR on the charger for "off", and lift it: it stays dark.
 13. Switch `wake_on_lift` off on the server and lift a dim Mini: nothing. Switch it on again.
 14. Hear the three sounds at the usual volume: pull the Wi-Fi so an error shows (the falling pair), send an alert from the server (the two pips), and let the battery run under the stock warning (three notes going down). Each should be clear and none harsh.
+
+## Voice interrupt, live calls, and the motion reading (2026-12-30)
+
+None of this has run on a board. Every number is a starting value.
+
+Both features need echo cancelling, and only the 2.16 has it: its second codec chip (ES7210) records what the speaker is sent, and Espressif's canceller takes that out of the microphone. Each board's `mini_layout.h` says so with `kHasEchoCancel` (2.16 true, 1.8 false). A board without it registers neither tool below, and that is how the server knows. Nothing about the 1.8 changes.
+
+### Voice interrupt
+
+While Taco speaks an ordinary answer, the microphone stays open with the canceller on. The cleaned sound is looked at on the Mini and sent nowhere. When `mini_barge_logic.h` says a child is talking, the Mini:
+
+1. sends `abort`, and drops the rest of the answer it holds,
+2. sends `listen start` with `"mode": "manual"` and `"interrupt": true`,
+3. sends the sound from the last 600 ms (`kBargeKeepPackets`, 10 packets) and goes on listening, as after a tap. The server ends the question at a pause.
+
+| What | Where | Starting value |
+|---|---|---|
+| Nothing counts this long after an answer starts | `kBargeSettleMs` | 500 ms |
+| The cleaned microphone must be this loud | `kBargeMinDb` | -32 dB below full scale |
+| ... and this far above what is left of Taco's voice | `kBargeOverLeakDb` | 10 dB |
+| What is left of his voice before anything is learned (cleaned minus played) | `kBargeLeakStartDb` | -20 dB |
+| How fast that estimate may fall, and its floor | `kBargeLeakFallDbPerS`, `kBargeLeakFloorDb` | 3 dB a second, -50 dB |
+| How long speech must last, and the longest gap in it | `kBargeSustainMs`, `kBargeGapMs` | 360 ms, 150 ms |
+| How long a played level still counts as playing | `kBargePlayHoldMs` | 300 ms |
+| Interrupts in a row with no words before it locks | `kBargeMisses` | 2 |
+
+- The canceller's own voice detector must say "speech" on each frame that counts.
+- It is off for a line the server marks (`tts start` with `"followup": false` or `"interrupt": false`): pause and limit lines, announcements, a timer's "Time's up", anything that is not an answer. It is also off with the ears off, in "off" on the charger, while the alarm shows, a timer chimes, a game, a call, a card, or the Wi-Fi screen is up, in the bedtime look, during a Find chirp, and face down. `WhyNoBarge` in the logic header is the whole list, and the log line `voice interrupt: not for this answer (...)` names the reason.
+- Two interrupts in a row that ended with no answer (fewer than 3 packets of speech came back) lock it until someone touches the screen or a button. A television must not keep cutting him off.
+- `self.interrupt.set {on}` is the grown-up's switch, kept in settings as `interrupt`, on by default. The status report has `interrupt` on a board that can.
+- After an interrupt the child's words are the next turn. The follow-up window does not open on top of it: the Mini is already listening, and the answer that follows gets its window as usual.
+- The log has counts and levels only: `voice interrupt: a voice stopped him (N frames heard, N counted, loudest -19 dB, his own voice left over -41 dB under what is played)`, and `voice interrupt: not needed (...)` with the same numbers after an answer nobody stopped. Never sound or words.
+
+Cost: the audio front end (about 46 kB of internal memory and 0.9 MB of PSRAM by Espressif's table) was already allocated with the canceller in it, so memory does not change. What changes is that it now runs while Taco speaks: Espressif gives about 48% of one core on an ESP32-S3 for this front end, where before the microphone path rested during speech. The taco's lips and face draw on the other tasks at the same time, so watch for stutter in the animation or the voice. Speaking time costs more battery for the same reason. Nobody has measured either.
+
+### Live calls
+
+A call between two Minis that both have echo cancelling is live: both talk and hear at once. The server asks each with `self.walkie.live {id, on}` right after `self.walkie.open`, and only when both say yes does it go live. If either cannot, the call is one side at a time, exactly as before.
+
+- An error when there is no such call, the call has ended, or the ears are off. A talk that was being held ends first (`talk_stop` is sent).
+- Live: the server holds one `tts start` open for the whole call. The Mini stays "speaking", plays the friend, and sends its microphone the whole time as plain sound, with no `listen start` and no `talk_start`. `self.walkie.floor` is ignored.
+- The screen says "Live call. Hold to mute", with the same red End. Holding the big button (or BOOT) mutes this side and the line reads "Muted. Let go to talk". The mute is local: packets are dropped on the Mini, and nothing is sent to say so.
+- `self.walkie.live {on: false}` goes back to one side at a time. `self.walkie.close` ends a live call like any other.
+- The voice interrupt is off during a call.
+
+### The motion reading in the health report
+
+`health.motion` in the status report: `ok`, `errors` (failed reads in a row, 0 to 20), `x`, `y`, `z` in g, `roll` and `pitch` in degrees, `lean` in whole degrees, `face_down`, and the board's `up_axis` and `sign` (`MOTION_UP_AXIS`, `MOTION_SCREEN_SIGN`). `MotionHealthJson` in `mini_logic.h` writes it, and the computer checks cover its exact shape. With shake play and pick up to wake both off, the chip is still read about once a second so the reading is never stale.
+
+### Check these on real 2.16s
+
+1. Ask for a long answer and say "Taco, stop" or a new question over it at arm's length, at volume 3 and at volume 5. He should stop within half a second and answer the new question. Read the `voice interrupt:` lines for the levels.
+2. Let him talk through a long answer in a quiet room and say nothing. He must never stop by himself. If he does, the canceller leaves more of his voice than the numbers assume: raise `kBargeOverLeakDb` or `kBargeMinDb`.
+3. Cough once, clap, and shut a door while he talks: no stop. Play a television near him: at most two false stops, then `two in a row held no words. Off until the Mini is touched.` in the log.
+4. If he never stops for a voice, read `loudest` and `left over` in the log. A `loudest` under -32 dB while you talked means `kBargeMinDb` is too high for this microphone. The 2.16's microphone gain is 30 dB, and his own voice may clip the microphone: if `left over` stays near -20 dB, the canceller is not converging. `counted` at 0 with a loud `loudest` means the voice detector never said "speech".
+5. Watch the lips and listen for clicks in his voice while he talks with the interrupt on. Compare with it off (`self.interrupt.set {on: false}`).
+6. With the alarm ringing, a timer's "Time's up", a game, the ears off, the bedtime look, and face down: talking does nothing.
+7. Call one 2.16 from the other. Both screens say "Live call". Talk at the same time in two rooms. Listen for your own voice coming back (echo) and for howling with the two in one room.
+8. Hold the big button in a live call: the friend stops hearing you, and you still hear them.
+9. Hang up from each side in turn. Call a 1.8 from a 2.16: one side at a time, as before.
+10. Open the Health page: the motion reading shows flat on a table (z near 1 or -1), then tilted.
+

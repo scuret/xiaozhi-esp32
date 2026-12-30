@@ -172,6 +172,11 @@ public:
         return true;
     }
 
+    // For the health report: the smoothed pull on the chip's own axes, in g. Zero until a reading has come.
+    float gx() const { return gx_; }
+    float gy() const { return gy_; }
+    float gz() const { return gz_; }
+
     // The two angles for one reading (x, y, z as the chip gives them, any length). Returns false, and leaves
     // *pitch alone, when the pitch cannot be told: on its side edge, or with no pull at all.
     static bool TiltAngles(Learned l, float x, float y, float z, float* roll, float* pitch) {
@@ -213,6 +218,42 @@ private:
     int screen_votes_ = 0;
     int up_votes_[4] = {0, 0, 0, 0};
 };
+
+// ---------- The motion reading in the health report ----------
+// What the Mini says about its motion chip, so a wrong mounting can be seen from the admin page without a cable.
+// The contract (2026-12-30): ok, errors 0..20, x y z in g with 2 decimals and each within -4..4, roll (-90..90)
+// and pitch (-180..180) in degrees with 1 decimal, lean in whole degrees, face_down, and the build's two
+// mounting numbers.
+struct MotionHealth {
+    bool ok = false;         // the chip answers
+    int errors = 0;          // read errors in a row right now
+    float x = 0, y = 0, z = 0;
+    float roll = 0, pitch = 0;
+    int lean = 0;            // what the taco leans by
+    bool face_down = false;
+    int up_axis = 0, sign = 0;
+};
+// A number for the report: inside its limits, and never "nan" or "inf", which are not JSON.
+inline float HealthNumber(float v, float low, float high) {
+    if (!(v == v)) return 0;
+    return v < low ? low : v > high ? high : v;
+}
+// The object as JSON text, exactly as the contract has it. size is the room in out; 256 is plenty.
+inline int MotionHealthJson(const MotionHealth& m, char* out, size_t size) {
+    int errors = m.errors < 0 ? 0 : m.errors > 20 ? 20 : m.errors;
+    int lean = m.lean < -90 ? -90 : m.lean > 90 ? 90 : m.lean;
+    // Adding 0 turns a "-0.00" that rounding made into "0.00".
+    auto tidy = [](float v, float low, float high, float step) {
+        float r = std::round(HealthNumber(v, low, high) / step) * step;
+        return static_cast<double>(r == 0 ? 0.f : r);
+    };
+    return std::snprintf(out, size,
+        "{\"ok\":%s,\"errors\":%d,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"roll\":%.1f,\"pitch\":%.1f,\"lean\":%d,"
+        "\"face_down\":%s,\"up_axis\":%d,\"sign\":%d}",
+        m.ok ? "true" : "false", errors, tidy(m.x, -4, 4, 0.01f), tidy(m.y, -4, 4, 0.01f), tidy(m.z, -4, 4, 0.01f),
+        tidy(m.roll, -90, 90, 0.1f), tidy(m.pitch, -180, 180, 0.1f), lean, m.face_down ? "true" : "false",
+        m.up_axis, m.sign);
+}
 
 // ---------- The wake-up alarm ----------
 struct Alarm {
