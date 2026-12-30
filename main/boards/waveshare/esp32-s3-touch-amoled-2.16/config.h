@@ -18,6 +18,9 @@
 #define PIN_NUM_TOUCH_INT GPIO_NUM_11
 
 #define AUDIO_CODEC_PA_PIN GPIO_NUM_46
+// The amplifier is an NS4150B (U8) fed from VCC3V3: Waveshare's schematic,
+// ESP32-S3-Touch-AMOLED-2.16-Schematic.pdf, "PA&SPEAKER&MIC". With 3.3 V here the codec library leaves the DAC's
+// volume alone, so the Mini's 100 is the DAC's full scale.
 #define AUDIO_CODEC_PA_VOLTAGE 3.3f
 #define AUDIO_CODEC_I2C_SDA_PIN GPIO_NUM_15
 #define AUDIO_CODEC_I2C_SCL_PIN GPIO_NUM_14

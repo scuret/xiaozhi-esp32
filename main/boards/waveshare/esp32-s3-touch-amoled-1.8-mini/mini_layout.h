@@ -82,6 +82,28 @@ constexpr int kTimerSmallY = 58;
 // edges it sits beside. Far enough in to clear the screen's round corners, which nobody has measured here.
 constexpr int kCornerButton = 46;
 
+// The walkie-talkie (mini_walkie.cc), on a screen 368 wide and 448 tall. Incoming and calling: a black band of
+// words on top, a black band of buttons at the bottom, and the taco between them at half his size (177 by 175 in
+// the 186 px left to him). The top band also covers the status line and the timer's small ring. Answer and
+// No thanks are 136 by 104 (about 11 by 8 mm) with 56 px (4 mm) between them, and kTouchSlop more round each.
+// Nobody has pressed them on a real 1.8: its touch has been reported as hard to hit.
+constexpr int kWalkieTop = 126;          // the band of words
+constexpr int kWalkieBottom = 136;       // the band of buttons
+constexpr int kWalkieTacoScale = 130;    // the taco between them, in 256ths of his usual size
+constexpr int kWalkieButtonW = 136;      // Answer, and No thanks
+constexpr int kWalkieButtonH = 104;
+constexpr int kWalkieButtonSide = 20;    // from the screen's side to each of the two
+constexpr int kWalkieButtonBottom = 20;  // under the buttons
+constexpr int kWalkieCancelW = 220;      // the one Cancel, in the middle
+// The call itself: the name, the round hold-to-talk button (216 across, about 17 mm), a line of words, and End.
+constexpr int kWalkieNameTop = 20;
+constexpr int kWalkieTalk = 216;
+constexpr int kWalkieTalkTop = 70;       // the button runs from 70 to 286
+constexpr int kWalkieLineTop = 292;      // the words under it
+constexpr int kWalkieEndW = 196;         // End runs from 354 to 426, 68 px under the big button
+constexpr int kWalkieEndH = 72;
+constexpr int kWalkieEndBottom = 22;
+
 }  // namespace mini_layout
 
 #endif

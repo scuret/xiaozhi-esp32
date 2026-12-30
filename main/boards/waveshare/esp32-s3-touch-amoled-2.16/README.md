@@ -53,3 +53,20 @@ Status: builds, and the rules pass their checks on a computer. Never run on the 
 - The visual timer on this board: the ring is 380 px across with an 18 px band, and the taco inside it is 85 percent of his usual size (`kTimerTacoScale` 218). The time starts 384 px down with the label under it. The X is in the bottom right corner. While he talks the small ring sits at 34, 64.
 - Ears off: the ear is 64 px, in the bottom left corner, 58 px in from both edges. Hold it for one second. With the ears off, BOOT shows the crossed ear and opens nothing. The volume button works as before.
 - This build has no phone setup page. With no saved network the Mini opens its own Wi-Fi screen, and a BOOT click while it starts opens the same screen.
+
+## Mini Taco: how loud it plays
+
+Status: builds, and the scale and the filter pass their checks on a computer. Never heard on the board. `../mini_common/README.md` has the full description and the table of levels.
+
+- The amplifier is an NS4150B (U8) on the 3.3 V supply, switched by GPIO 46, with 150k in each input (Waveshare's schematic, "PA&SPEAKER&MIC"). `AUDIO_CODEC_PA_VOLTAGE` is 3.3, so the Mini's 100 is the ES8311's full scale (volume register 0xBF) and nothing is above it.
+- The loudest of the five volume levels, with the grown-up's limit at 80, now plays 2 dB below full scale. It was 6 dB below.
+- Everything played goes through a 350 Hz high-pass first (`mini::SpeakerHighPass`), so the amplifier and the speaker are not asked for bass the speaker cannot make. The echo reference is taken after the codec, so it hears the filtered sound, as it should.
+
+## Mini Taco: the walkie-talkie
+
+Status: builds, and the rules pass their checks on a computer. Never run on the board. `../mini_common/README.md` has the full description.
+
+- Incoming and calling: a band of words 140 px tall on top, a band of buttons 140 px tall at the bottom, and the taco between them at 55 percent of his usual size (`kWalkieTacoScale` 140, about 190 by 188 px).
+- Answer (green, right) and No thanks (red, left) are 160 by 112 px each, 48 px in from the sides, with 64 px between them. Cancel is 240 by 112 px in the middle.
+- The call screen: the friend's name 26 px down, the round hold-to-talk button 240 px across from 84 to 324, the line of words at 332, and End, 210 by 76 px, from 384 to 460. End needs a hold of 0.4 seconds.
+- Holding BOOT does what the big button does.

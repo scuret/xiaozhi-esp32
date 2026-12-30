@@ -36,6 +36,7 @@
 #include "mini_portal.h"
 #include "mini_timer.h"
 #include "mini_mute.h"
+#include "mini_walkie.h"
 #include "mini_logic.h"
 #include "assets/lang_config.h"
 
@@ -177,7 +178,10 @@ public:
         // of those covers them and a finger on one of those can never reach the switch.
         {
             MiniTimer::Hooks hooks = timer_hooks_;
-            hooks.taco_scale = [this](int scale) { taco_.SetScale(scale); };
+            hooks.taco_scale = [this](int scale) {
+                timer_scale_ = scale;
+                ApplyTacoScale();
+            };
             hooks.happy = [this](bool on) { taco_.Flash("happy", on ? static_cast<uint32_t>(mini::kTimerChimeMs) : 0); };
             timer_.Begin(this, hooks);
         }
@@ -202,10 +206,29 @@ public:
             auto board_showing = game_hooks_.showing;
             game_hooks_.showing = [this, board_showing](bool on) {
                 game_showing_ = on;
-                taco_.SetPaused(dark_ || on);
+                UpdatePaused();
                 if (board_showing) board_showing(on);
             };
             game_.Begin(this, game_hooks_);
+        }
+        // Mini Taco: the walkie-talkie. Made last on this screen, so a call covers the taco, a story, a card, and
+        // the "ears off" switch, and a finger on a call can reach none of them.
+        {
+            MiniWalkie::Hooks hooks = walkie_hooks_;
+            // While a call shows the taco between its bands, the call says how big he is, not the timer.
+            hooks.taco_scale = [this](int scale) {
+                walkie_scale_ = scale;
+                ApplyTacoScale();
+            };
+            hooks.happy = [this](bool on) {
+                taco_.Flash("happy", on ? static_cast<uint32_t>(mini::kWalkieRingMs + mini::kWalkieRingGraceMs) : 0);
+            };
+            hooks.covered = [this](bool on) {
+                walkie_covers_ = on;
+                UpdatePaused();
+            };
+            hooks.window_ok = [this]() { return !story_.Showing() && !cards_.Showing() && !wifi_.IsOpen() && !game_showing_; };
+            walkie_.Begin(this, hooks);
         }
         BuildPowerMark();
         // Mini Taco: Find my Taco. A clear cover takes the touch that stops the chime, so it does nothing else.
@@ -287,7 +310,7 @@ public:
             return;
         }
         dark_ = dark;
-        taco_.SetPaused(dark || game_showing_);
+        UpdatePaused();
         if (dark) {
             HideVolume();
             lv_obj_remove_flag(cover_, LV_OBJ_FLAG_HIDDEN);
@@ -440,6 +463,9 @@ public:
     MiniStory& story() { return story_; }
     MiniTimer& timer() { return timer_; }
     MiniMute& mute() { return mute_; }
+    MiniWalkie& walkie() { return walkie_; }
+    // Set before SetupUI runs. The display fills in the hooks that change the taco.
+    void SetWalkieHooks(MiniWalkie::Hooks hooks) { walkie_hooks_ = std::move(hooks); }
     // Set before SetupUI runs. The display fills in the two hooks that change the taco.
     void SetTimerHooks(MiniTimer::Hooks hooks) { timer_hooks_ = std::move(hooks); }
     void SetMuteHooks(MiniMute::Hooks hooks) { mute_hooks_ = std::move(hooks); }
@@ -526,6 +552,10 @@ private:
         lv_timer_pause(volume_timer_);
     }
     void UpdateSleepy() { taco_.SetSleepy(bedtime_ || face_down_ || low_battery_); }
+    // Display lock held. He is not drawn while the screen is dark, a game has it, or a call covers him.
+    void UpdatePaused() { taco_.SetPaused(dark_ || game_showing_ || walkie_covers_); }
+    // Display lock held. His size: a call that shows him decides, and otherwise the timer does.
+    void ApplyTacoScale() { taco_.SetScale(walkie_scale_ > 0 ? walkie_scale_ : timer_scale_); }
 
     // The battery mark, drawn from shapes: an outline with a nub, a red sliver when low, and green with a white
     // bolt when charging. It sits under the right end of the status bar.
@@ -630,6 +660,11 @@ private:
     MiniTimer::Hooks timer_hooks_;
     MiniMute mute_;
     MiniMute::Hooks mute_hooks_;
+    MiniWalkie walkie_;
+    MiniWalkie::Hooks walkie_hooks_;
+    bool walkie_covers_ = false;  // display lock
+    int timer_scale_ = 256;       // display lock: the taco's size as the timer wants it
+    int walkie_scale_ = 0;        // display lock: as a call wants it, or 0
     MiniStory::ChoiceFn on_story_choice_;
     std::function<void()> on_story_tap_;
     lv_obj_t* warm_ = nullptr;
@@ -805,6 +840,10 @@ protected:
     // Mini Taco: "ears off". Kept in the settings store ("muted"). While set, nothing opens the microphone.
     std::atomic<bool> muted_{false};
     std::atomic<bool> mute_note_owed_{false};  // the switch was used and the server has not heard yet
+    // Mini Taco: the walkie-talkie. walkie_mic_: the call wants its microphone open now. boot_walkie_: the BOOT
+    // press that is down went to a call, so letting it go does too. Nothing about a call is kept across a restart.
+    std::atomic<bool> walkie_mic_{false};
+    std::atomic<bool> boot_walkie_{false};
     // Mini Taco: Find my Taco.
     std::atomic<bool> chirping_{false};
     std::atomic<int64_t> chirp_until_ms_{0};
@@ -961,9 +1000,15 @@ protected:
         if ((timer.running() || timer.done()) && (alarm_.showing() || game.showing())) {
             timer.Cancel(mini::TimerWhy::kInterrupted);
         }
-        // While Taco listens, talks, or shows a story picture, the timer is the small ring in the corner.
+        // A call gives way to the alarm: it ends, and the server is told.
+        auto& walkie = display_->walkie();
+        if (walkie.showing() && alarm_.showing()) {
+            walkie.Abort();
+        }
+        // While Taco listens, talks, or shows a story picture, the timer is the small ring in the corner. It is
+        // there during a call too, where the call covers it, and it goes on counting.
         timer.SetTalking(state == kDeviceStateListening || state == kDeviceStateSpeaking ||
-                         state == kDeviceStateConnecting || display_->story().Showing());
+                         state == kDeviceStateConnecting || display_->story().Showing() || walkie.showing());
         // Away from home the network list can wait for hours, so waiting for Wi-Fi holds the screen only as long as
         // a card does.
         bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
@@ -974,8 +1019,9 @@ protected:
         // A game counts as use for as long as it has the screen, paused or not: it ends itself after three paused
         // minutes, and the screen dims a minute after that.
         // A timer that is counting or chiming keeps the screen lit for as long as it runs.
+        // So does a call, from the first ring to the kind line at its end.
         in.busy = alarm_.showing() || game.showing() || chirping_ || timer.running() || timer.chiming() ||
-                  (state != kDeviceStateIdle && !waiting_for_wifi);
+                  walkie.showing() || (state != kDeviceStateIdle && !waiting_for_wifi);
         // A card or the Wi-Fi screen stays at full brightness for five minutes, then dims like anything else.
         // So does "Time's up!" once its chime has stopped.
         in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi || timer.done();
@@ -1016,9 +1062,9 @@ protected:
         FlushGameResult(false);
         FlushTimerResult(false);
         FlushMuteNote(false);
-        if (display_->timer().running() || display_->timer().chiming()) {
+        if (display_->timer().running() || display_->timer().chiming() || display_->walkie().showing()) {
             // A timer goes on counting with Wi-Fi down and the line closed, and the stock timer must not switch the
-            // Mini off under it.
+            // Mini off under it. Nor under a call.
             power_save_timer_->WakeUp();
         }
         if (alarm_.showing() || off_) {
@@ -1053,7 +1099,8 @@ protected:
             std::lock_guard<std::mutex> lock(sleep_mutex_);
             idle = sleep_.idle_ms(NowMs()) / 1000;
         }
-        if (pmic_->IsDischarging() && idle >= kLingerSeconds) {
+        // A call needs the line however long the child only listens.
+        if (pmic_->IsDischarging() && idle >= kLingerSeconds && !display_->walkie().active()) {
             app.RestWhenIdle();  // from here the stock timer switches the Mini off
             return;
         }
@@ -1404,6 +1451,9 @@ protected:
     // Any task. Shuts or opens the ears. at_mini: the switch on the screen did it, so the server is told.
     void SetMuted(bool muted, bool at_mini) {
         bool changed = muted_.exchange(muted) != muted;
+        if (muted) {
+            display_->walkie().Abort();  // ears off during a call ends it, and the server is told
+        }
         // The microphone first. This also ends a question that is being heard.
         Application::GetInstance().SetMicMuted(muted);
         if (muted) {
@@ -1452,6 +1502,55 @@ protected:
         });
     }
 
+    // ---- The walkie-talkie ----
+    // Display lock held, either task. Opens or shuts the microphone for a call, the way a held question does:
+    // the usual "listen start" in manual mode, sound, and "listen stop". The server knows this Mini is in a call
+    // and sends the sound to the friend. No "the button is held" notes are sent.
+    // Opening is queued behind the "talk_start" note, which the caller has just queued, so the server hears
+    // "talk_start" first. Shutting is done before "talk_stop" is queued: the main task stops listening before it
+    // runs its queue, so the server hears "listen stop" first.
+    void WalkieMic(bool open) {
+        auto& app = Application::GetInstance();
+        walkie_mic_ = open;
+        if (!open) {
+            app.StopListening();
+            return;
+        }
+        MarkBusy();
+        app.Schedule([this]() {
+            auto& app = Application::GetInstance();
+            // Only from idle. From "speaking" this would cut the voice that is playing, and tell the server to
+            // stop it. Let go already, or ears off: nothing opens.
+            if (walkie_mic_ && EarsOn() && app.GetDeviceState() == kDeviceStateIdle) {
+                app.StartListening();
+            }
+        });
+    }
+    // Any task. What stands in the way of a call showing on this Mini right now.
+    mini::WalkieBlock WalkieBlockNow() {
+        DeviceState state = Application::GetInstance().GetDeviceState();
+        mini::WalkieBlock block;
+        block.off = off_;
+        block.muted = muted_;
+        block.not_ready = state != kDeviceStateIdle && state != kDeviceStateSpeaking &&
+                          state != kDeviceStateListening && state != kDeviceStateConnecting;
+        DisplayLockGuard lock(display_);
+        block.alarm = alarm_.showing();
+        block.game = display_->game().showing();
+        block.wifi_open = display_->wifi().IsOpen();
+        return block;
+    }
+    // Main task. A call has just taken the screen: Find my Taco stops, and a question being asked ends here and
+    // goes to Taco as it is.
+    void WalkieTookScreen() {
+        StopChirp();
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateListening) {
+            esp_timer_stop(hold_timer_);
+            app.StopListening();
+        }
+    }
+
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.sclk_io_num = EXAMPLE_PIN_NUM_LCD_PCLK;
@@ -1468,6 +1567,13 @@ protected:
     // Main task or a button's task. The start of a held question.
     void StartHoldTalk() {
         auto& app = Application::GetInstance();
+        // During a call BOOT is the big button on the screen: hold to talk to the friend. While a call rings or
+        // is being made it does nothing. It never starts a question for Taco.
+        if (display_->walkie().showing()) {
+            boot_walkie_ = true;
+            display_->walkie().TalkKey(true);
+            return;
+        }
         if (!EarsOn()) {
             EarsOffNudge();  // ears off: the button does not open the microphone
             return;
@@ -1479,6 +1585,10 @@ protected:
         esp_timer_start_periodic(hold_timer_, kHoldNoteUs);
     }
     void StopHoldTalk() {
+        if (boot_walkie_.exchange(false)) {
+            display_->walkie().TalkKey(false);
+            return;
+        }
         esp_timer_stop(hold_timer_);
         Application::GetInstance().StopListening();
     }
@@ -1616,6 +1726,7 @@ protected:
         }
         Application::GetInstance().Schedule([this]() {
             auto& app = Application::GetInstance();
+            display_->walkie().Abort();  // a call ends here, and the server is told before the line closes
             if (app.GetDeviceState() == kDeviceStateSpeaking) {
                 app.AbortSpeaking(kAbortReasonNone);
             } else if (app.GetDeviceState() == kDeviceStateListening) {
@@ -1640,6 +1751,7 @@ protected:
         StopChirp();
         display_->game().Stop(mini::GameWhy::kInterrupted);
         display_->timer().Cancel(mini::TimerWhy::kInterrupted);
+        display_->walkie().Abort();
         Application::GetInstance().RestWhenIdle();
         ApplyScreen();
     }
@@ -1692,8 +1804,10 @@ protected:
     // sends the question now, and a tap while he talks stops him.
     void OnTacoTap() {
         auto& app = Application::GetInstance();
-        if (!ScreenLit() || display_->game().showing()) {
-            return;  // the dark and dim screens' covers and the game take every touch first: a second lock on the door
+        if (!ScreenLit() || display_->game().showing() || display_->walkie().showing()) {
+            // The dark and dim screens' covers, the game, and a call take every touch first: a second lock on the
+            // door. A call never lets a question for Taco begin.
+            return;
         }
         MarkBusy();
         switch (app.GetDeviceState()) {
@@ -1830,7 +1944,8 @@ protected:
             // Hearing a password needs the server, so the Mini must be idle and online.
             .listen_start = [this]() {
                 auto& app = Application::GetInstance();
-                if (!EarsOn() || app.GetDeviceState() != kDeviceStateIdle || !WifiManager::GetInstance().IsConnected()) {
+                if (!EarsOn() || app.GetDeviceState() != kDeviceStateIdle || !WifiManager::GetInstance().IsConnected() ||
+                    display_->walkie().showing()) {
                     return false;
                 }
                 MarkBusy();
@@ -1870,6 +1985,42 @@ protected:
         display_->SetMuteHooks({
             .flip = [this](bool muted) { SetMuted(muted, true); },
             .busy = [this]() { MarkBusy(); },
+        });
+        display_->SetWalkieHooks({
+            .event = [this](const std::string& id, mini::WalkieEvent event) {
+                cJSON* params = cJSON_CreateObject();
+                cJSON_AddStringToObject(params, "id", id.c_str());
+                cJSON_AddStringToObject(params, "event", mini::WalkieEventName(event));
+                SendNote("notifications/walkie", params);
+            },
+            .mic = [this](bool open) { WalkieMic(open); },
+            // The ring is the chime the timer uses, at the volume in use, and never over a voice.
+            .chime = []() {
+                Application::GetInstance().Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.PlaySound(Lang::Sounds::OGG_SUCCESS);
+                    }
+                });
+            },
+            .attention = [this]() { WakeScreen(); },
+            .busy = [this]() { MarkBusy(); },
+            .ears_on = [this]() { return EarsOn(); },
+            .ears_nudge = [this]() { EarsOffNudge(); },
+            // A friend's voice arrives the way Taco's does, so "speaking" is all the Mini knows of it.
+            .playing = []() { return Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking; },
+            // The line is opened and closed on the main task, so that is where it is asked about.
+            .check_line = [this]() {
+                Application::GetInstance().Schedule([this]() {
+                    if (!Application::GetInstance().LineOpen()) {
+                        display_->walkie().LineLost();
+                    }
+                });
+            },
+            .taco_scale = nullptr,  // the display fills these four in
+            .happy = nullptr,
+            .covered = nullptr,
+            .window_ok = nullptr,
         });
         display_->SetGameHooks({
             .tilt = [this](float* right, float* down) { return motion_.Tilt(right, down); },
@@ -2090,6 +2241,9 @@ protected:
                           Property("max_seconds", kPropertyTypeInteger, mini::kGameMinSeconds, mini::kGameMaxSeconds),
                           Property("best", kPropertyTypeInteger)}),
             [this](const PropertyList& properties) -> ToolResult {
+                if (display_->walkie().active()) {
+                    return std::unexpected(std::string("A call is on."));
+                }
                 mini::GameKind kind = mini::GameFromName(properties["game"].value<std::string>());
                 DeviceState state = Application::GetInstance().GetDeviceState();
                 mini::GameBlock block;
@@ -2172,6 +2326,63 @@ protected:
             PropertyList({Property("muted", kPropertyTypeBoolean)}),
             [this](const PropertyList& properties) {
                 SetMuted(properties["muted"].value<bool>(), false);
+                return true;
+            });
+        // Mini Taco: the walkie-talkie. The server decides who may call whom, and relays the sound. The Mini is the
+        // screen, the button, and the microphone, and tells the server what the child did with notifications/walkie.
+        mcp_server.AddTool("self.walkie.ring",
+            "Someone is calling: show \"<name> is calling\" with Answer and No thanks, and ring for up to 30 seconds. An error when the ears are off.",
+            PropertyList({Property("id", kPropertyTypeString), Property("name", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                bool fresh = !display_->walkie().active();
+                if (const char* why = display_->walkie().Ring(properties["id"].value<std::string>(),
+                                                              properties["name"].value<std::string>(), WalkieBlockNow())) {
+                    return std::unexpected(std::string(why));
+                }
+                if (fresh) {
+                    WalkieTookScreen();
+                }
+                return true;
+            });
+        mcp_server.AddTool("self.walkie.calling",
+            "This Mini is calling someone: show \"Calling <name>...\" with a red Cancel.",
+            PropertyList({Property("id", kPropertyTypeString), Property("name", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                bool fresh = !display_->walkie().active();
+                if (const char* why = display_->walkie().Calling(properties["id"].value<std::string>(),
+                                                                 properties["name"].value<std::string>(), WalkieBlockNow())) {
+                    return std::unexpected(std::string(why));
+                }
+                if (fresh) {
+                    WalkieTookScreen();
+                }
+                return true;
+            });
+        mcp_server.AddTool("self.walkie.open",
+            "The call is answered: show the call screen, with hold to talk and End. For a call that is ringing or being made here.",
+            PropertyList({Property("id", kPropertyTypeString), Property("name", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                if (const char* why = display_->walkie().Open(properties["id"].value<std::string>(),
+                                                              properties["name"].value<std::string>(), WalkieBlockNow())) {
+                    return std::unexpected(std::string(why));
+                }
+                return true;
+            });
+        mcp_server.AddTool("self.walkie.floor",
+            "Who is talking in the call: who is \"me\", \"them\", or \"none\". While it is \"them\" the microphone stays shut.",
+            PropertyList({Property("id", kPropertyTypeString), Property("who", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                if (const char* why = display_->walkie().Floor(properties["id"].value<std::string>(),
+                                                               properties["who"].value<std::string>())) {
+                    return std::unexpected(std::string(why));
+                }
+                return true;
+            });
+        mcp_server.AddTool("self.walkie.close",
+            "The call is over. why is ended, declined, no_answer, busy, unavailable, time_up, or limit. True even when no such call shows.",
+            PropertyList({Property("id", kPropertyTypeString), Property("why", kPropertyTypeString, std::string("ended"))}),
+            [this](const PropertyList& properties) {
+                display_->walkie().Close(properties["id"].value<std::string>(), properties["why"].value<std::string>());
                 return true;
             });
         mcp_server.AddTool("self.taco.set_spicy",
@@ -2292,6 +2503,17 @@ public:
                 cJSON_AddNumberToObject(timer, "left_s", left_s);
             } else {
                 cJSON_AddNullToObject(root, "timer");
+            }
+        }
+        // Mini Taco: the walkie-talkie. {id, state} while a call is being made, ringing, or open, and null otherwise.
+        {
+            std::string call_id, call_state;
+            if (display_->walkie().Status(&call_id, &call_state)) {
+                cJSON* walkie = cJSON_AddObjectToObject(root, "walkie");
+                cJSON_AddStringToObject(walkie, "id", call_id.c_str());
+                cJSON_AddStringToObject(walkie, "state", call_state.c_str());
+            } else {
+                cJSON_AddNullToObject(root, "walkie");
             }
         }
 

@@ -12,8 +12,8 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 ## What is here
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
-- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all four on a computer (415 checks).
+- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_i2c.h`: the parts.
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all five on a computer (538 checks).
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
 ## What a board's folder holds
@@ -142,3 +142,127 @@ What to know:
 - An https sign-in page must have a valid certificate.
 - While a page stands in the way, the rest of the firmware is not told "connected" on a build for a plain http server. On the usual https build it is told, so that a wrong reading of the network cannot keep the Mini offline; a sign-in page cannot read what goes to an https server.
 - `self.get_device_status` carries `wifi_portal`: `"none"`, `"accepted"`, `"signed_in"`, or `"blocked"`. Each outcome writes one log line that starts with `portal:`.
+
+## How loud it plays (2026-12-29)
+
+Status: builds for both boards, and the scale and the filter pass their checks on a computer. Nobody has heard it on a board, and nobody has measured either speaker.
+
+The owner said the Minis were not very loud. This is the whole path from the server's sound to the speaker, and what was changed.
+
+### The path
+
+1. The server sends Opus at 16 kHz. The firmware decodes it to 16-bit samples and Espressif's rate converter brings them to 24 kHz, the rate both codecs run at. No software gain or volume multiply touches the samples. (The converter should not change the level. That has not been measured.)
+2. The taco's mouth reads the samples (`TacoCharacter::HearOutput`), unchanged.
+3. `mini::SpeakerHighPass` (`mini_logic.h`) takes out the bass. This is new.
+4. The codec library (`esp_codec_dev`) hands the samples to the ES8311 over I2S. The volume is not applied to the samples. It is the ES8311's DAC volume register (0x32): 0xBF is 0 dB, the DAC's full scale, each step is half a decibel, and above 0xBF the chip multiplies the samples and clips the loud ones.
+5. The ES8311's output is already set to drive a load (register 0x13 is 0x10), its equalizer is bypassed, and its range compressor is off. Waveshare's own code sets the same.
+6. An NS4150B class-D amplifier drives the speaker. On both boards it runs from the 3.3 V supply, is switched on by GPIO 46, and has a 150k resistor in each input, which Waveshare's board file for the 2.16 gives as 6 dB of gain (its file for the 1.8 gives no figure, and the parts are the same).
+
+### The volume scale
+
+`mini::ChipVolume` turns the Mini's volume (0 to 100) into the codec library's number, and `mini::SpeakerDb` says how far below full scale that plays. 100 is the DAC's full scale on both boards, and nothing is above it.
+
+The server's volume button has five levels, evenly spread from 25 to the grown-up's limit. The limit is 80 unless the grown-up moves it.
+
+| Limit | Level 1 | Level 2 | Level 3 | Level 4 | Level 5 |
+|---|---|---|---|---|---|
+| 80 (sends 25, 39, 53, 66, 80) | 18 dB down | 14 | 10 | 6 | 2 |
+| 100 (sends 25, 44, 63, 81, 100) | 18 dB down | 12.5 | 7 | 2 | 0 |
+
+Before this change the 2.16 played those levels 22.5, 18.5, 14, 10, and 6 dB down with the limit at 80. The 1.8 played them 19, 15, 10.5, 6.5, and 2.5 dB down, and with the limit at 100 its loudest level was 3.5 dB above the DAC's full scale. That was because its codec class told the library the amplifier ran from 5 V, and the library lifts the DAC to match. The 1.8 now says 3.3 V (`AUDIO_CODEC_PA_VOLTAGE` in its `config.h`), as the 2.16 always did.
+
+So with the limit at 80 the 2.16's loudest level is 4 dB louder than before and the 1.8's is half a decibel louder. Setting the limit to 100 on the admin page adds 2 dB more on both.
+
+### The high-pass
+
+A second-order Butterworth high-pass at 350 Hz (`kSpeakerCornerHz`), applied to everything played: speech, the chimes, and the alarm. It is 3 dB down at 350 Hz, 1 dB down at 490 Hz, a quarter of a decibel down at 700 Hz, 12 dB down at 175 Hz, and 22 dB down at 100 Hz.
+
+Why: the speakers are tiny. The 1.8's schematic gives 12 by 10 mm, 8 ohms, 1 W, and the 2.16's does not say. A speaker that size makes almost no sound below several hundred hertz, but the amplifier still pushes the cone and draws the current. Bass is where a small speaker buzzes, where it can be damaged at full volume, and where a 3.3 V supply sags. The filter makes nothing louder by itself. It makes full scale safer to use.
+
+Cost: in the build it is about 35 instructions a sample, all in the chip's own float unit, with no library call. At 24,000 samples a second that is roughly 1 percent of one core, or half a millisecond for each 60 ms of sound. That is counted from the build's machine code. It has not been timed on a board.
+
+Two things to know:
+
+- Three of the stock sounds are almost all bass: the error sound (`exclamation`, around 63 Hz), the server's alert sound (`vibration`, around 175 Hz), and the low battery sound (around 100 to 160 Hz). They lose 10 to 15 dB. This speaker could barely play them before. They need replacing with sounds pitched above 500 Hz. The chimes the Mini uses for the alarm, the timer, Find my Taco, and the volume button (`success` and `popup`) sit at 520 to 830 Hz and lose about half a decibel.
+- `SpeakerHighPass(rate, 0)` switches the filter off, to compare by ear.
+
+### Not done, and why
+
+- **No gain above full scale**, in the chip or in software. It is the only loudness left in the firmware, and it clips whatever is already loud. The clean way to use it is on the server, which can make quiet speech louder without clipping the loud parts.
+- **The ES8311's range compressor** (registers 0x34 and 0x35) could do the same inside the chip. Waveshare's code does not use it, and its behavior on speech is not known here.
+- **The ES8311's own equalizer** could hold the high-pass. The data sheet does not give the number format of its coefficients, so the filter is in software, where it is tested.
+
+### Listen for these on a real board
+
+At the loudest level, with the limit at 80 and then at 100: speech that crackles or sounds torn on loud words (the amplifier or the speaker is past its limit), a buzz or rattle from the case, the screen flickering or dimming in time with the sound, and a restart (the 3.3 V supply is sagging). If any of them happens, say at which level. If speech sounds thin, the corner can come down.
+
+## The walkie-talkie (2026-12-29)
+
+Status: builds for both boards, and the rules pass 98 checks on a computer. It has never run on a board, and the server's side is not written yet.
+
+Two Tacos talk through the server, one side at a time: hold to talk, let go to listen. The server decides who may call whom, relays the sound, and ends the call. The Mini is the screen, the button, and the microphone. The rules are in `mini_walkie_logic.h`, `mini_walkie.cc` draws them, and each board's sizes are in its `mini_layout.h` (`kWalkie...`).
+
+### What the server sends
+
+| Tool | What the Mini does |
+|---|---|
+| `self.walkie.ring {id, name}` | Shows "<name> is calling", lights the screen, and chimes every 2.5 seconds for 30 seconds. An error when the ears are off, the Mini is off, starting, or updating, the alarm shows, a game runs, the Wi-Fi screen is open, or another call is on. |
+| `self.walkie.calling {id, name}` | Shows "Calling <name>..." with a red Cancel. No chime. |
+| `self.walkie.open {id, name}` | Shows the call screen. Only for a call that is ringing or being made here. |
+| `self.walkie.floor {id, who}` | `who` is `me`, `them`, or `none`. On `them` the microphone shuts at once. |
+| `self.walkie.close {id, why}` | Ends the call with one kind line for 2 seconds. `why` is `ended`, `declined`, `no_answer`, `busy`, `unavailable`, `time_up`, or `limit`. Always true. |
+
+- An id is `w` and 12 hex characters. A name is cut to plain ASCII, 24 bytes, and an empty one becomes "A friend".
+- Every tool is safe to send twice. The same `ring`, `calling`, or `open` again changes nothing and is true.
+- `open` and `floor` for a call the Mini does not have answer with an error ("No such call." or "That call has ended.") and change nothing. `close` for one is true and changes nothing. A call that has ended here can never be opened or rung again.
+- The status report has `walkie: {id, state}` with `calling`, `ringing`, or `open`, and `walkie: null` otherwise.
+
+### What the Mini sends
+
+`notifications/walkie {id, event}`, where the event is `answer`, `decline`, `cancel`, `hangup`, `talk_start`, or `talk_stop`.
+
+- Answer sends `answer` and waits for `open`. If `open` does not come in 8 seconds the Mini sends `hangup` and shows the "ended" line.
+- No thanks sends `decline`, and Cancel sends `cancel`. Both go straight back to the taco with no line.
+- End sends `hangup` and shows "Bye for now!".
+- The Mini also stops by itself, as a backstop for a server that went quiet: a ring ends 33 seconds after it began (nothing is sent), and a call being made ends after 45 seconds (`cancel` is sent).
+
+### Talking
+
+Holding the big button, or BOOT, during an open call:
+
+1. The Mini sends `talk_start`.
+2. It opens the microphone the way a held question does: the usual `listen start` in manual mode, then sound. It does not wait for `floor: me`.
+3. On letting go it sends `listen stop`, then `talk_stop`.
+
+- The server must treat sound from a Mini in an open call as sound for the friend, and must not start a turn for Taco on `listen stop`.
+- No "the button is held" notes (`notifications/hold`) are sent during a call, and no `abort` is ever sent.
+- If the server answers `floor: them`, the microphone shuts at once and the Mini sends `listen stop` and `talk_stop`.
+- The friend's voice arrives as an ordinary `tts start`, sound, and `tts stop`. The Mini drops sound that comes before `tts start`, and it needs `tts stop` to open its microphone again.
+- While a voice plays, or the floor is `them`, holding shows a gold ring and "Wait for <name>" and opens nothing. So a child cannot cut a friend off.
+- The call screen covers the taco, so his lips do not move for a friend's voice.
+
+### What ends or blocks a call here
+
+- Ears off: `ring` is an error. A call the child asked Taco to make still shows, but its microphone never opens: holding shows the crossed ear. Switching the ears off during a call sends `hangup` (or `decline` or `cancel`, by the state) and returns to the taco.
+- The wake-up alarm, a held PWR, and "off" do the same.
+- The line to the server closing shows the "ended" line. The Mini looks about once a second.
+- A call takes every touch on the screen: a tap cannot reach the taco, a card, or the ear, and no question for Taco can begin. A tilt game cannot start during a call.
+- A timer goes on counting behind a call. A card or a story picture that arrives waits under it.
+- The screen stays lit for the whole call, and the Mini does not rest on battery during one.
+- Nothing about a call is saved. After a restart there is none.
+
+### Check these on two real boards
+
+1. Ask Taco on one Mini to call the other. The caller shows "Calling ..." with Cancel, and the other rings with the taco small and happy between the words and the buttons.
+2. Let it ring from a dark screen and from a dim one: the screen lights, and the chime repeats at the volume in use.
+3. Press Answer. Both show the call screen within a second or two.
+4. Hold the big button and talk: it turns green with a beating ring, and the friend's Mini turns dark with a gold speaker and waves. Listen for the first word: the microphone opens a moment after the press.
+5. Let go. Listen for the last word arriving whole, and check the friend's button turns blue again when the sound ends.
+6. Do the same with BOOT held, on both boards.
+7. Hold while the friend talks: the gold ring and "Wait for ..." show, and the friend is not cut off.
+8. Tap End quickly: "Hold to end" shows and the call goes on. Hold it for half a second: both show a kind line and return to the taco.
+9. No thanks, Cancel, and an unanswered ring: each side shows the right screen and line.
+10. Switch the ears off with the ear on the taco screen, then ring that Mini: the caller is told it is unavailable. During a call the call covers the ear, so switch the ears off from the admin page: the call ends on both sides.
+11. Pull Wi-Fi from one side during a call: both end, and neither is left on the call screen.
+12. Start a timer, then a call: the timer is still right after the call.
+13. On the 1.8, check the two incoming buttons can be hit by a small finger. Its touch has been reported as a little off.

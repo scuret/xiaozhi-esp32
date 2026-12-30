@@ -47,13 +47,17 @@ public:
     using Es8311AudioCodec::Es8311AudioCodec;
     void OutputData(std::vector<int16_t>& data) override {
         TacoCharacter::HearOutput(data.data(), data.size());
+        // Mini Taco: the bass this small speaker cannot play is taken out before the amplifier (mini_logic.h).
+        high_pass_.Process(data.data(), data.size());
         Es8311AudioCodec::OutputData(data);
     }
 
 protected:
-    // Mini Taco: the Mini's own volume scale, in place of the stock one. A starting value: it was chosen for the
-    // 2.16's speaker, and nobody has heard this board.
+    // Mini Taco: the Mini's own volume scale (mini::ChipVolume in mini_logic.h), in place of the stock one.
     int ChipVolume(int volume) const override { return mini::ChipVolume(volume); }
+
+private:
+    mini::SpeakerHighPass high_pass_{AUDIO_OUTPUT_SAMPLE_RATE};
 };
 
 class WaveshareEsp32s3TouchAMOLED1inch8Mini : public MiniTacoBoard {
@@ -218,7 +222,7 @@ public:
     virtual AudioCodec* GetAudioCodec() override {
         static CharmAudioCodec audio_codec(i2c_bus_, I2C_NUM_0, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR);
+            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, true, false, AUDIO_CODEC_PA_VOLTAGE);
         return &audio_codec;
     }
 };

@@ -33,6 +33,8 @@ public:
     using BoxAudioCodec::BoxAudioCodec;
     void OutputData(std::vector<int16_t>& data) override {
         TacoCharacter::HearOutput(data.data(), data.size());
+        // Mini Taco: the bass this small speaker cannot play is taken out before the amplifier (mini_logic.h).
+        high_pass_.Process(data.data(), data.size());
         BoxAudioCodec::OutputData(data);
     }
 
@@ -47,6 +49,9 @@ public:
             esp_codec_dev_set_out_vol(output_dev_, mini::ChipVolume(output_volume_));
         }
     }
+
+private:
+    mini::SpeakerHighPass high_pass_{AUDIO_OUTPUT_SAMPLE_RATE};
 };
 
 class WaveshareEsp32s3TouchAMOLED2inch16 : public MiniTacoBoard {

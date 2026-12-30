@@ -614,10 +614,19 @@ private:
 };
 
 // ---------- The speaker's volume scale ----------
-// The stock scale runs from 50 dB below full to full, so 80 plays 10 dB down and anything under 40 is close to
-// silent on a small speaker. This scale runs from 30 dB below full at 1 to full at 100, so the whole slider is
-// usable: 80 plays 6 dB down and 25 plays 22 dB down. 0 is still silent.
-// The numbers are starting values: nobody has measured the speaker.
+// What the codec is given (0 to 100) for the Mini's volume (0 to 100). The codec library turns its number into
+// decibels in half steps, with 100 as 0 dB: the DAC's digital full scale, where the ES8311's volume register is 0xBF.
+// That holds only when the board tells the library the amplifier's true supply (3.3 V on both boards, so the library
+// adds nothing and takes nothing away). Above 0 dB the chip would multiply the samples and clip the loud ones, so
+// the scale stops there.
+// The server's volume button has five levels, evenly spread from 25 to the grown-up's limit, and the limit is 80
+// unless the grown-up moves it. So the scale has three parts:
+//   1 to 25     30 dB down to 18 dB down. Bedtime's softer sound lands here, and a limit set under 25.
+//   25 to 80    18 dB down to 2 dB down. With the limit at 80 the five levels are 18, 14, 10, 6, and 2 dB down:
+//               4 dB a step, which the ear hears as a clear step each time.
+//   80 to 100   2 dB down to full. A limit above 80 buys the last 2 dB.
+// Before 2026-12-29 the scale was one line from 30 dB down to full, so the loudest of the five levels played 6 dB
+// down on the 2.16. The numbers are still starting values: nobody has measured either speaker.
 inline int ChipVolume(int volume) {
     if (volume <= 0) {
         return 0;
@@ -625,8 +634,76 @@ inline int ChipVolume(int volume) {
     if (volume > 100) {
         volume = 100;
     }
-    return 40 + (volume * 60 + 50) / 100;
+    if (volume >= 80) {
+        return 96 + (volume - 80) / 5;
+    }
+    if (volume >= 25) {
+        return 64 + ((volume - 25) * 32 + 27) / 55;
+    }
+    return 39 + volume;
 }
+// How far below the DAC's full scale a volume plays, in dB (0 is full, and it is never above 0). Silence is -96.
+inline float SpeakerDb(int volume) {
+    int chip = ChipVolume(volume);
+    return chip <= 0 ? -96.0f : (chip - 100) * 0.5f;
+}
+
+// ---------- The speaker's high-pass ----------
+// Takes the bass out of everything on its way to the speaker. Both boards drive a tiny speaker (12 by 10 mm on the
+// 1.8) from a small amplifier on the 3.3 V supply. A speaker that size makes almost no sound below several hundred hertz, but
+// the amplifier still pushes the cone and still draws the current: bass is where a small speaker buzzes, where it
+// can be damaged at full volume, and where the supply sags. With the bass gone the rest can play at full scale.
+// A second-order Butterworth high-pass at 350 Hz: 3 dB down at 350 Hz, 1 dB down at 490 Hz, a quarter of a dB down
+// at 700 Hz, 12 dB down at 175 Hz, and 22 dB down at 100 Hz. A voice keeps its words (they live above 300 Hz) and
+// loses only the part of its pitch that this speaker could not play.
+// A high-pass can lift a peak that was already at full scale by a little, so the result is held inside 16 bits
+// and never wraps round.
+// The corner is a starting value: nobody has measured either speaker.
+constexpr float kSpeakerCornerHz = 350.0f;
+class SpeakerHighPass {
+public:
+    explicit SpeakerHighPass(int sample_rate = 24000, float corner_hz = kSpeakerCornerHz) { Set(sample_rate, corner_hz); }
+    // Chooses the corner. A corner of 0 or less, or one the sample rate cannot carry, switches the filter off.
+    void Set(int sample_rate, float corner_hz) {
+        Reset();
+        on_ = sample_rate > 0 && corner_hz > 0 && corner_hz < sample_rate * 0.45f;
+        if (!on_) {
+            return;
+        }
+        const double w = 2.0 * 3.14159265358979323846 * corner_hz / sample_rate;
+        const double c = std::cos(w), alpha = std::sin(w) / 1.4142135623730951;  // Q of 0.7071: Butterworth
+        const double a0 = 1.0 + alpha;
+        b0_ = static_cast<float>((1.0 + c) / 2.0 / a0);
+        b1_ = static_cast<float>(-(1.0 + c) / a0);
+        a1_ = static_cast<float>(-2.0 * c / a0);
+        a2_ = static_cast<float>((1.0 - alpha) / a0);
+    }
+    bool on() const { return on_; }
+    void Reset() { z1_ = z2_ = 0.0f; }
+    // Filters n samples where they lie. One task only: it remembers the samples before.
+    void Process(int16_t* data, size_t n) {
+        if (!on_ || data == nullptr) {
+            return;
+        }
+        float z1 = z1_, z2 = z2_;
+        for (size_t i = 0; i < n; i++) {
+            const float x = data[i];
+            const float y = b0_ * x + z1;
+            z1 = b1_ * x - a1_ * y + z2;
+            z2 = b0_ * x - a2_ * y;
+            // Rounded by hand: a cast is one instruction on the chip's own float unit, and a library call is not.
+            data[i] = y >= 32767.0f ? 32767 : y <= -32768.0f ? -32768 : static_cast<int16_t>(y >= 0.0f ? y + 0.5f : y - 0.5f);
+        }
+        // After a long silence the memory shrinks toward numbers too small to be worth carrying.
+        z1_ = std::fabs(z1) < 1e-12f ? 0.0f : z1;
+        z2_ = std::fabs(z2) < 1e-12f ? 0.0f : z2;
+    }
+
+private:
+    bool on_ = false;
+    float b0_ = 1.0f, b1_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f;  // b2 is b0
+    float z1_ = 0.0f, z2_ = 0.0f;
+};
 
 // ---------- One button for talking and for the volume ----------
 // A board with no volume button uses BOOT for both. Held for kBootHoldMs it starts a question, and letting go sends

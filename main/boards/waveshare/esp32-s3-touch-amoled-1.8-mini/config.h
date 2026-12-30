@@ -16,6 +16,10 @@
 #define AUDIO_I2S_GPIO_DOUT GPIO_NUM_8
 
 #define AUDIO_CODEC_PA_PIN GPIO_NUM_46
+// The amplifier is an NS4150B (U10) fed from VCC3V3, the same 3.3 V as the codec: Waveshare's schematic,
+// ESP32-S3-Touch-AMOLED-1.8.pdf, "PA&SPEAKER&MIC". The codec class's stock figure is 5 V, and with it the codec
+// library lifts the DAC 3.6 dB above its full scale, which clips loud sound inside the chip.
+#define AUDIO_CODEC_PA_VOLTAGE 3.3f
 #define AUDIO_CODEC_I2C_SDA_PIN GPIO_NUM_15
 #define AUDIO_CODEC_I2C_SCL_PIN GPIO_NUM_14
 #define AUDIO_CODEC_ES8311_ADDR ES8311_CODEC_DEFAULT_ADDR
