@@ -12,8 +12,9 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 ## What is here
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
-- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all five on a computer (538 checks).
+- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_follow.*`, `mini_i2c.h`: the parts.
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all seven on a computer (628 checks).
+- `sounds/`: three alert sounds that take the place of the stock ones in a Mini build. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes them.
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
 ## What a board's folder holds
@@ -266,3 +267,78 @@ Holding the big button, or BOOT, during an open call:
 11. Pull Wi-Fi from one side during a call: both end, and neither is left on the call screen.
 12. Start a timer, then a call: the timer is still right after the call.
 13. On the 1.8, check the two incoming buttons can be hit by a small finger. Its touch has been reported as a little off.
+
+## The follow-up window, pick up to wake, and three new sounds (2026-12-29)
+
+Status: builds for both boards, and the rules pass 90 new checks on a computer. None of it has run on a board.
+
+### The follow-up window
+
+After Taco finishes a spoken answer, the Mini opens its microphone by itself for a few seconds, so the child can reply without tapping again. The rules are in `mini_follow_logic.h`, the ring is `mini_follow.cc`, and the part that needs the line and the microphone is in `main/application.cc` (`StartFollowUp`, `PromoteFollowUp`, and the `tts` messages).
+
+- **The setting.** `self.followup.set {seconds}`: 0 is off, and 3 to 8 is on (1 and 2 become 3, more than 8 becomes 8). It is kept in the settings store (`followup`) and starts at 0, so nothing changes until the server sets it. `self.get_device_status` carries `followup_s`.
+- **When a window opens.** After a `tts start` that did not say `"followup": false`, with at least three packets of sound in it, ended by `tts stop` and not by the child's tap, when the Mini is back at rest with nothing else on the screen.
+- **What blocks it.** A card, a timer (counting, chiming, or "Time's up!"), a game, a call, a story picture with two choices, the Wi-Fi screen, the alarm, ears off, a dim or dark screen, "off", lying face down, Find my Taco, and a closed line. A story picture with no choices does not block it. Nor does the bedtime look: the Mini leaves bedtime to the server, which is expected to set the length to 0 for wind-down. Each refusal writes one log line that starts with `follow-up:`.
+- **One answer, one window.** Each spoken answer opens one window at most. A silent window is followed by nothing, so two windows never open in a row with nothing said between them.
+- **Six in a row.** After six windows in a row with no tap and no button between them, no more open until the child taps or presses. This is our own addition: a voice on a television could otherwise keep Taco answering all night.
+- **How the microphone opens.** The Mini waits for the speaker to finish (the firmware's own "playback drained" event, at most 3 seconds), then sends the usual `listen start` with one more field, `"followup": true`, and starts sending sound. The mode on the wire is `manual`, the same as after a tap: on this firmware the server ends a tapped question at a pause, and "manual" only means that the Mini goes back to rest after the answer. The decision is made on the main task and the window is timed on the screen's task, so the window is only believed to have ended elsewhere once the main task has said the listening started (`FollowUp::Started`). Without that, a tick in between could forget the window and leave the microphone open with nothing to close it.
+- **The mark.** A soft green ring breathes round the ear in the bottom left corner for as long as the microphone is open. The status line says "Listening" as it does after a tap. The ring's size is in each board's `mini_layout.h` (`kFollowRing`, `kFollowRingWidth`).
+- **How it closes.** The firmware has a voice detector (Espressif's AFE with the WebRTC detector, which every Mini build includes), and the window uses it. With no voice for the set seconds, the Mini sends `listen stop` and rests. The detector is not believed for the first 400 ms, when it may hear the speaker's tail. Once it hears a voice, the question is the server's to end at a pause, as after a tap, and the Mini itself closes the window only after 8 seconds of quiet, or 30 seconds in all.
+- **A tap or BOOT during the window.** In a window where nothing has been heard, either one makes it an ordinary question: the Mini sends `listen stop`, then a plain `listen start`, and goes on listening with the microphone open. BOOT then sends its "held" notes as always. A tap after the child has begun to speak sends the question now, as a tap does while he listens.
+- **The screen's minute.** A window in which nothing is heard is not use. It does not restart the minute before the screen dims, and it does not hold off the stock power timer. A Mini left alone dims one minute after Taco stopped talking, and switches off on battery when it would have.
+- **Battery.** For each spoken answer the microphone, the voice processing, the Opus encoder, and the Wi-Fi sending run for the set seconds more. At 5 seconds and twenty answers a day that is under two minutes of extra listening a day. Nobody has measured the current.
+
+What the server must send or put up with:
+
+- `"followup": false` on every `tts start` that must not be followed by a window. Without the field a window is allowed.
+- A `listen start` with `"followup": true` and `"mode": "manual"`. If the turn holds no words the server stays silent. It may still send the empty `tts start`, `tts stop` pair: that pair holds no sound and never opens a window.
+- A `listen stop` arriving after the server has already ended the question at a pause, when its answer is slow. It should be ignored, as it is today.
+- A `listen stop` and a plain `listen start` back to back, when the child taps or holds BOOT in a window.
+- A `listen stop` with no `listen start` before it, when BOOT is pressed and let go in the moment the window still waits for the speaker to finish.
+- No `listen start` at all, when something blocked the window.
+
+### Pick up to wake
+
+When the screen is dim or dark, lifting the Mini lights it. The rules are in `mini_lift_logic.h`, `mini_motion.cc` feeds them from the motion chip 20 times a second, and `OnLift` in `mini_board.h` decides whether the screen may light.
+
+- **What a lift is.** The Mini was still for 1.5 seconds. Then a push (the pull on the chip leaves 1 g by 0.12 g or more), and a tilt of 25 degrees or more from how it rested, held for a quarter of a second with the pull back within 0.08 g of 1 g, all within 3 seconds of the first movement. After a lift, or after 3 seconds of movement with no lift, nothing counts until it has been still again.
+- **What is not.** A bump on the table has no tilt. A car's shaking is never still, and a turn or a brake pushes sideways, which makes the pull larger than 1 g and so is not a tilt. A pocket on a walk is never still. Turning it over slowly has no push.
+- **Two unused lifts.** A lift can still count once each time someone carrying it stops and starts. So after two lifts in a row that lit the screen and were followed by no touch and no button, lifts stop lighting it until someone touches it or presses a button.
+- **Not use.** A lift lights the screen and starts its minute, but it is not counted as use (`mini::ScreenSleep::Lift`). It does not keep the line open, and it does not hold off the stock power timer. A screen that had gone dark goes dark again a minute after an unused lift. A shake on a screen that a lift lit does not count as use either.
+- **Never.** While the Mini is "off", while the bedtime look is on, and when the setting is off. Ears off makes no difference.
+- **The setting.** `self.lift.set {on}`, kept in the settings store (`lift`), on unless switched off. `self.get_device_status` carries `wake_on_lift`. It works with shake and tilt play switched off.
+- **On battery.** The Mini switches itself off a few minutes after its last use, as before. A Mini that is off cannot feel a lift: PWR starts it. So on battery this wakes a dim screen, and on the charger a dim or dark one.
+- **The chip's own interrupt is not used.** Neither board's `config.h` names a pin for it, and Waveshare's page for the 1.8 does not say where it goes. The firmware already reads the chip 20 times a second with the screen dark, and the processor never sleeps in this build, so an interrupt would save nothing today. It would matter only with light sleep, which this firmware does not use.
+- Every number is a starting value. Nobody has lifted a board with this on it.
+
+### Three new sounds
+
+The stock error sound (`exclamation`), server alert sound (`vibration`), and low battery sound are nearly all bass, and the speaker's 350 Hz high-pass leaves almost nothing of them. A Mini build now carries its own three, in `sounds/`.
+
+| File | Used for | Notes | Sounds for | Peak |
+|---|---|---|---|---|
+| `exclamation.ogg` | an error | A5 then E5 (880, 659 Hz), a gentle falling pair | 0.57 s | -3.1 dBFS |
+| `vibration.ogg` | the server's alert | two short pips on C6 (1047 Hz) | 0.29 s | -3.0 dBFS |
+| `low_battery.ogg` | low battery | B5, G5, E5 (988, 784, 659 Hz), slow and going down | 0.93 s | -2.9 dBFS |
+
+- Each note is a sine with one quiet overtone an octave up, a 12 ms soft start, and a fade. At least 99.8% of each sound's energy is between 600 Hz and 3 kHz, and 0.01% or less is below 350 Hz.
+- They are our own, written out by `firmware/tools/gen_mini_sounds.py` in the minitaco repo. Nothing is copied from any product. The script also checks them, and `--check` checks the files without writing.
+- The format is the stock sounds' own: Ogg Opus, mono, 16 kHz, 60 ms packets, 16 kbit/s. The peak matches the stock success chime.
+- `main/CMakeLists.txt` embeds a file in `sounds/` in place of the stock file with the same name when `CONFIG_MINI_TACO` is on. The code still says `Lang::Sounds::OGG_EXCLAMATION` and so on. Every other board keeps the stock sounds.
+
+### Check these on a real board
+
+1. Start the Mini and look at the log for `Motion chip found`. Ask Taco something: the answer plays and nothing new happens, because the window is off until the server sets it.
+2. Set the window to 5 seconds on the server. Ask something. When he stops talking, the green ring breathes round the ear, with no cut-off last word and no ring before he has finished.
+3. Say nothing. The ring goes after about 5 seconds, Taco says nothing, and no second ring comes.
+4. Ask again, and answer him inside the window without tapping. He answers, and the ring comes back.
+5. Play his own voice loudly near the microphone at the moment the window opens. The log should not say a voice was heard in the first moment. If the window often runs 8 seconds with nobody talking, the detector is hearing the room: say so.
+6. Tap him during an empty window, then talk: an ordinary question. Do the same with BOOT held, on both boards.
+7. With a card showing, a timer running, a game, the ears off, and the Mini face down: no ring after an answer, and a `follow-up: not opened (...)` line in the log.
+8. Leave him alone after an answer: the screen dims a minute after he stopped talking, not later.
+9. Let the screen dim on a table. Bump the table: it stays dim. Pick the Mini up and look at it: it lights within about half a second. Put it down, let it dim, and pick it up from standing on its edge.
+10. Let it dim, lift it twice a minute apart without touching the screen: the third lift does nothing. Touch the screen, let it dim, and a lift works again.
+11. Carry it dim in a pocket for a walk, and ride with it in a car. Count the `screen awake (picked up` lines in the log: there should be two at most.
+12. Switch the bedtime look on, let the screen dim, and lift it: it stays dim. Hold PWR on the charger for "off", and lift it: it stays dark.
+13. Switch `wake_on_lift` off on the server and lift a dim Mini: nothing. Switch it on again.
+14. Hear the three sounds at the usual volume: pull the Wi-Fi so an error shows (the falling pair), send an alert from the server (the two pips), and let the battery run under the stock warning (three notes going down). Each should be clear and none harsh.

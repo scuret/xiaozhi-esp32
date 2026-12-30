@@ -1155,6 +1155,18 @@ if(NOT LANG_DIR STREQUAL "en-US")
 endif()
 
 file(GLOB COMMON_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/common/*.ogg)
+# Mini Taco: a sound in boards/waveshare/mini_common/sounds takes the place of the stock sound with the same file
+# name, in Mini builds only. The stock error, alert, and low battery sounds are nearly all bass, which the Mini's
+# small speaker cannot play. The files are made by firmware/tools/gen_mini_sounds.py in the minitaco repo.
+if(CONFIG_MINI_TACO)
+    file(GLOB MINI_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/boards/waveshare/mini_common/sounds/*.ogg)
+    foreach(MINI_SOUND ${MINI_SOUNDS})
+        get_filename_component(FILENAME ${MINI_SOUND} NAME)
+        list(REMOVE_ITEM COMMON_SOUNDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/common/${FILENAME}")
+        list(APPEND COMMON_SOUNDS ${MINI_SOUND})
+        message(STATUS "Mini Taco sound in place of the stock one: ${FILENAME}")
+    endforeach()
+endif()
 
 # If target chip is ESP32, exclude specific files to avoid build errors
 if(CONFIG_IDF_TARGET_ESP32)

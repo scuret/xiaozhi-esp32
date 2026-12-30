@@ -28,6 +28,8 @@
 #include "settings.h"
 #include "taco_character.h"
 #include "charm_cards.h"
+#include "mini_follow.h"
+#include "mini_follow_logic.h"
 #include "mini_wifi.h"
 #include "mini_story.h"
 #include "mini_motion.h"
@@ -186,6 +188,8 @@ public:
             timer_.Begin(this, hooks);
         }
         mute_.Begin(this, mute_hooks_);
+        // Mini Taco: the follow-up window's listening mark, a soft ring round that ear.
+        follow_mark_.Begin(this);
         // Mini Taco: a tap on the Wi-Fi icon opens the Wi-Fi screen. The icon is small, so the whole corner counts.
         lv_obj_t* corner = lv_obj_create(lv_screen_active());
         lv_obj_remove_style_all(corner);
@@ -290,6 +294,9 @@ public:
             lv_obj_add_flag(warm_, LV_OBJ_FLAG_HIDDEN);
         }
     }
+    bool bedtime() const { return bedtime_; }
+    // Display lock held. The follow-up window's listening mark.
+    void SetFollowMark(bool on) { follow_mark_.Show(on); }
     // Display lock held. A dark screen: a black cover over everything that also swallows every touch, the panel
     // switched off, and the taco not drawn. "Off" on the charger and the screen going dark both use it. The board
     // decides when, and sets the brightness.
@@ -660,6 +667,7 @@ private:
     MiniTimer::Hooks timer_hooks_;
     MiniMute mute_;
     MiniMute::Hooks mute_hooks_;
+    MiniFollow follow_mark_;
     MiniWalkie walkie_;
     MiniWalkie::Hooks walkie_hooks_;
     bool walkie_covers_ = false;  // display lock
@@ -844,6 +852,17 @@ protected:
     // press that is down went to a call, so letting it go does too. Nothing about a call is kept across a restart.
     std::atomic<bool> walkie_mic_{false};
     std::atomic<bool> boot_walkie_{false};
+    // Mini Taco: the follow-up window (mini_follow_logic.h). The length is kept in the settings store
+    // ("followup"), and starts at 0, which is off, until the server sets it.
+    std::mutex follow_mutex_;
+    mini::FollowUp follow_;  // guarded by follow_mutex_
+    std::atomic<int> follow_seconds_{0};
+    // Mini Taco: pick up to wake (mini_lift_logic.h). Kept in the settings store ("lift"), on unless switched off.
+    // lift_unused_: lifts in a row that lit the screen with no touch or button after them. lift_lit_: the screen
+    // was last lit by a lift, and nobody has touched the Mini since.
+    std::atomic<bool> lift_on_{true};
+    std::atomic<int> lift_unused_{0};
+    std::atomic<bool> lift_lit_{false};
     // Mini Taco: Find my Taco.
     std::atomic<bool> chirping_{false};
     std::atomic<int64_t> chirp_until_ms_{0};
@@ -875,6 +894,110 @@ protected:
         Settings settings("display");
         int saved = settings.GetInt("brightness", 75);
         return saved <= 0 ? 10 : saved;
+    }
+
+    // Any task. Someone really used the Mini: a touch on a lit screen, a tap on the taco, or a side button. Lifts
+    // count again, and a shake counts as use again.
+    void HandUsed() {
+        lift_unused_ = 0;
+        lift_lit_ = false;
+    }
+
+    // LVGL task, display lock held. The motion chip saw a lift. A dim or dark screen lights, as it does for a
+    // side button, but the lift is not counted as use: see mini::ScreenSleep::Lift.
+    void OnLift() {
+        if (!mini::LiftMayWake(lift_on_, off_, display_->bedtime(), ScreenLit(), lift_unused_)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex_);
+            sleep_.Lift(NowMs());
+        }
+        lift_unused_++;
+        lift_lit_ = true;
+        ESP_LOGI(TAG, "screen awake (picked up, %d in a row with no touch)", lift_unused_.load());
+        ApplyScreen();
+    }
+
+    // ---- The follow-up window ----
+    // Display lock held. What is on the screen now, for mini::FollowBlocked.
+    mini::FollowScreen FollowScreenNow(bool not_idle) {
+        mini::FollowScreen s;
+        s.not_idle = not_idle;
+        s.ears_off = muted_;
+        s.off = off_;
+        s.line_closed = false;  // the application checks the line itself, on the main task
+        s.card = display_->cards().Showing();
+        auto& timer = display_->timer();
+        s.timer = timer.running() || timer.chiming() || timer.done();
+        s.game = display_->game().showing();
+        s.call = display_->walkie().showing();
+        s.story_choice = display_->story().Choosing();
+        s.wifi = display_->wifi().IsOpen();
+        s.alarm = alarm_.showing();
+        s.dim = display_->dim();
+        s.dark = display_->dark();
+        s.face_down = face_down_;
+        s.chirp = chirping_;
+        return s;
+    }
+    // Main task. "tts stop" arrived and the Mini is back at rest: open the window, or say in the log why not.
+    void OnSpeechEnd(int packets, bool aborted) {
+        auto& app = Application::GetInstance();
+        mini::FollowBlock why = mini::FollowBlock::kNone;
+        bool open;
+        {
+            DisplayLockGuard lock(display_);
+            mini::FollowScreen screen = FollowScreenNow(app.GetDeviceState() != kDeviceStateIdle);
+            screen.line_closed = !app.LineOpen();
+            std::lock_guard<std::mutex> follow_lock(follow_mutex_);
+            open = follow_.SpeechEnd(packets, aborted, screen, NowMs(), &why);
+        }
+        if (!open) {
+            if (follow_seconds_ > 0) {
+                ESP_LOGI(TAG, "follow-up: not opened (%s)", mini::FollowBlockName(why));
+            }
+            return;
+        }
+        if (!app.StartFollowUp()) {
+            std::lock_guard<std::mutex> follow_lock(follow_mutex_);
+            follow_.Cancel();
+            ESP_LOGI(TAG, "follow-up: the microphone did not open");
+            return;
+        }
+        {
+            // From here FollowTick may believe the application about whether the follow-up is still in hand.
+            std::lock_guard<std::mutex> follow_lock(follow_mutex_);
+            follow_.Started();
+        }
+        ESP_LOGI(TAG, "follow-up: listening for %d s", follow_seconds_.load());
+    }
+    // LVGL task, display lock held, a few times a second. Closes the window when its time is up, and shows the
+    // listening mark while its microphone is open. True while a window is up and nothing has been heard in it.
+    bool FollowTick() {
+        auto& app = Application::GetInstance();
+        mini::FollowUp::Do what;
+        bool open, empty;
+        {
+            std::lock_guard<std::mutex> lock(follow_mutex_);
+            if (!follow_.up()) {
+                display_->SetFollowMark(false);
+                return false;
+            }
+            const bool was_empty = follow_.empty();
+            what = follow_.Tick(NowMs(), app.FollowUpActive(), app.FollowUpMicOpen(),
+                                app.GetAudioService().IsVoiceDetected(), FollowScreenNow(false));
+            open = follow_.open();
+            // The tick that closes an empty window is still not use: the Mini is "listening" until the main task
+            // has stopped it, and that moment must not restart the screen's minute.
+            empty = follow_.empty() || (what == mini::FollowUp::Do::kClose && was_empty);
+        }
+        display_->SetFollowMark(open);
+        if (what == mini::FollowUp::Do::kClose) {
+            ESP_LOGI(TAG, "follow-up: closed");
+            app.StopListening();
+        }
+        return empty;
     }
 
     // Any task. Use of the Mini that is not a button: it restarts the idle minute and the stock power timer.
@@ -937,6 +1060,7 @@ protected:
     // and the caller must do nothing else with that press. From a dim screen the press brings full brightness back
     // and this returns false, so the button does its usual job too: the taco was showing, and a press is meant.
     bool WakeByButton() {
+        HandUsed();
         if (StopChirp()) {
             return true;  // Find my Taco was sounding: the press only stops it
         }
@@ -970,6 +1094,9 @@ protected:
         {
             std::lock_guard<std::mutex> lock(sleep_mutex_);
             touched = sleep_.Touch(NowMs());
+        }
+        if (touched != mini::ScreenSleep::Touched::kIgnored) {
+            HandUsed();
         }
         if (touched == mini::ScreenSleep::Touched::kWoke) {
             ESP_LOGI(TAG, "screen bright again (a touch)");
@@ -1012,6 +1139,9 @@ protected:
         // Away from home the network list can wait for hours, so waiting for Wi-Fi holds the screen only as long as
         // a card does.
         bool waiting_for_wifi = state == kDeviceStateWifiConfiguring || (wifi_open && state == kDeviceStateStarting);
+        // A follow-up window in which nothing has been heard is not use: the minute before the screen dims
+        // started when Taco stopped talking, and the window does not start it again.
+        bool empty_follow = FollowTick() && state == kDeviceStateListening;
         mini::ScreenSleep::Now in;
         // Never dim or go dark under the alarm, or in any state but idle: listening, speaking, connecting, starting,
         // showing a pairing code, or updating. The seconds between a question and its answer are idle, and far under
@@ -1021,7 +1151,7 @@ protected:
         // A timer that is counting or chiming keeps the screen lit for as long as it runs.
         // So does a call, from the first ring to the kind line at its end.
         in.busy = alarm_.showing() || game.showing() || chirping_ || timer.running() || timer.chiming() ||
-                  walkie.showing() || (state != kDeviceStateIdle && !waiting_for_wifi);
+                  walkie.showing() || (state != kDeviceStateIdle && !waiting_for_wifi && !empty_follow);
         // A card or the Wi-Fi screen stays at full brightness for five minutes, then dims like anything else.
         // So does "Time's up!" once its chime has stopped.
         in.reading = display_->cards().Showing() || wifi_open || waiting_for_wifi || timer.done();
@@ -1074,7 +1204,14 @@ protected:
             return;
         }
         if (state == kDeviceStateListening || state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
-            power_save_timer_->WakeUp();  // ScreenTick counts these as use
+            bool empty_follow;
+            {
+                std::lock_guard<std::mutex> lock(follow_mutex_);
+                empty_follow = follow_.empty();
+            }
+            if (!(state == kDeviceStateListening && empty_follow)) {
+                power_save_timer_->WakeUp();  // ScreenTick counts these as use
+            }
             return;
         }
         if (state != kDeviceStateIdle || display_ == nullptr) {
@@ -1439,6 +1576,19 @@ protected:
         });
     }
 
+    // Any task. The follow-up window's length: 0 is off, 3 to 8 seconds. save: keep it across restarts.
+    void SetFollowSeconds(int seconds, bool save) {
+        seconds = mini::FollowSeconds(seconds);
+        {
+            std::lock_guard<std::mutex> lock(follow_mutex_);
+            follow_.SetSeconds(seconds);
+        }
+        if (follow_seconds_.exchange(seconds) != seconds && save) {
+            Settings("charm", true).SetInt("followup", seconds);
+            ESP_LOGI(TAG, "follow-up window: %d s", seconds);
+        }
+    }
+
     // ---- Ears off ----
     // Any task. May the microphone open? Every way to start listening asks here first.
     bool EarsOn() const { return mini::MicMayOpen(muted_, off_); }
@@ -1579,6 +1729,13 @@ protected:
             return;
         }
         MarkBusy();
+        {
+            // A follow-up window that is up becomes an ordinary held question.
+            std::lock_guard<std::mutex> lock(follow_mutex_);
+            if (follow_.OnButton()) {
+                app.PromoteFollowUp();
+            }
+        }
         app.SendMcpMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/hold\",\"params\":{}}");
         app.StartListening();
         esp_timer_stop(hold_timer_);
@@ -1810,6 +1967,12 @@ protected:
             return;
         }
         MarkBusy();
+        HandUsed();
+        mini::FollowUp::Tap follow_tap;
+        {
+            std::lock_guard<std::mutex> lock(follow_mutex_);
+            follow_tap = follow_.OnTap();
+        }
         switch (app.GetDeviceState()) {
             case kDeviceStateIdle:
                 if (!EarsOn()) {
@@ -1819,6 +1982,11 @@ protected:
                 app.StartListening();
                 break;
             case kDeviceStateListening:
+                if (follow_tap == mini::FollowUp::Tap::kPromote) {
+                    // A tap in an empty follow-up window is an ordinary question: he goes on listening.
+                    app.PromoteFollowUp();
+                    break;
+                }
                 app.StopListening();
                 break;
             case kDeviceStateSpeaking:
@@ -1839,7 +2007,8 @@ protected:
                 }
                 // On a dim screen he still gets dizzy, but the shake does not count as use and does not brighten
                 // the screen, for the same reason.
-                if (ScreenLit()) {
+                // Nor on a screen that a lift lit and nobody has touched since: that may be a pocket too.
+                if (ScreenLit() && !lift_lit_) {
                     MarkBusy();
                 }
                 display_->taco().Flash("silly", kDizzyMs);  // "silly" is his dizzy face
@@ -1860,7 +2029,9 @@ protected:
                 }
             },
             .lean = [this](int deg) { display_->taco().Lean(deg); },
+            .lift = [this]() { OnLift(); },
         });
+        motion_.SetLift(lift_on_);
         alarm_.Begin(i2c_bus_, display_, {
             .light = [this](int percent) {
                 // LVGL task. The alarm switches on a Mini that was "off" on its charger, and lights a dim or dark screen.
@@ -2328,6 +2499,27 @@ protected:
                 SetMuted(properties["muted"].value<bool>(), false);
                 return true;
             });
+        // Mini Taco: the follow-up window. After a spoken answer the Mini listens by itself for this long.
+        mcp_server.AddTool("self.followup.set",
+            "After Taco answers, listen without a tap for this many seconds: 0 is off, 3 to 8 is on. Kept across restarts.",
+            PropertyList({Property("seconds", kPropertyTypeInteger, 0, mini::kFollowMaxSeconds)}),
+            [this](const PropertyList& properties) {
+                SetFollowSeconds(properties["seconds"].value<int>(), true);
+                return true;
+            });
+        // Mini Taco: pick up to wake.
+        mcp_server.AddTool("self.lift.set",
+            "Switch pick up to wake on or off: lifting the Mini lights a dim or dark screen. Kept across restarts.",
+            PropertyList({Property("on", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) {
+                bool on = properties["on"].value<bool>();
+                if (lift_on_.exchange(on) != on) {
+                    Settings("charm", true).SetBool("lift", on);
+                    ESP_LOGI(TAG, "pick up to wake %s", on ? "on" : "off");
+                }
+                motion_.SetLift(on);
+                return true;
+            });
         // Mini Taco: the walkie-talkie. The server decides who may call whom, and relays the sound. The Mini is the
         // screen, the button, and the microphone, and tells the server what the child did with notifications/walkie.
         mcp_server.AddTool("self.walkie.ring",
@@ -2423,6 +2615,10 @@ protected:
                 timer_result_ = timer_owed;
                 timer_pending_ = true;
             }
+            // The follow-up window's length (off until the server sets it), and pick up to wake (on).
+            SetFollowSeconds(settings.GetInt("followup", 0), false);
+            lift_on_ = settings.GetBool("lift", true);
+            motion_.SetLift(lift_on_);
             // Ears off survives a restart. The microphone is shut here, before anything can listen.
             if (settings.GetBool("muted", false)) {
                 muted_ = true;
@@ -2430,6 +2626,13 @@ protected:
                 display_->mute().Set(true, false);
             }
         }
+        Application::GetInstance().SetSpeechHooks({
+            .start = [this](bool allowed) {
+                std::lock_guard<std::mutex> lock(follow_mutex_);
+                follow_.SpeechStart(allowed);
+            },
+            .end = [this](int packets, bool aborted) { OnSpeechEnd(packets, aborted); },
+        });
         ESP_LOGI(TAG, "start number %d, after: %s", boots_, mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
             display_->wifi().OnConnectFailed(ssid, reason, chosen);
@@ -2494,6 +2697,9 @@ public:
         cJSON_AddStringToObject(root, "build", mini::BuildName(app_desc->version, app_desc->app_elf_sha256).c_str());
         // Mini Taco: "ears off", and the visual timer while one counts down (null when none does).
         cJSON_AddBoolToObject(root, "muted", muted_.load());
+        // The follow-up window's length in seconds (0 is off), and pick up to wake.
+        cJSON_AddNumberToObject(root, "followup_s", follow_seconds_.load());
+        cJSON_AddBoolToObject(root, "wake_on_lift", lift_on_.load());
         {
             std::string timer_id;
             int left_s = 0;

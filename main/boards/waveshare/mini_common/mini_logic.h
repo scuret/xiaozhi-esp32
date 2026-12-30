@@ -301,6 +301,18 @@ public:
     }
     // Something that needs the child arrived (a new card, the alarm). True when the screen was dim or dark.
     bool Attention(int64_t now_ms) { return Button(now_ms) != Level::kLit; }
+    // The Mini was picked up (mini_lift_logic.h). A dim or dark screen lights, and the minute before it dims starts
+    // again. It is not counted as use: a Mini that rides in a pocket must not keep its line open or stay switched
+    // on, and a screen that had gone dark goes dark again after the minute. Says what the screen was.
+    Level Lift(int64_t now_ms) {
+        Level was = level_;
+        if (was != Level::kLit) {
+            level_ = Level::kLit;
+            seen_ms_ = now_ms;
+            woke_ = false;
+        }
+        return was;
+    }
     // Use that is not a touch or a button (a tap that reached the taco, a picture from the server). It counts as
     // use and restarts the minute, but never brightens a dim screen or lights a dark one.
     void Activity(int64_t now_ms) {

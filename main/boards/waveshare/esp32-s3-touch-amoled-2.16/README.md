@@ -70,3 +70,11 @@ Status: builds, and the rules pass their checks on a computer. Never run on the 
 - Answer (green, right) and No thanks (red, left) are 160 by 112 px each, 48 px in from the sides, with 64 px between them. Cancel is 240 by 112 px in the middle.
 - The call screen: the friend's name 26 px down, the round hold-to-talk button 240 px across from 84 to 324, the line of words at 332, and End, 210 by 76 px, from 384 to 460. End needs a hold of 0.4 seconds.
 - Holding BOOT does what the big button does.
+
+## The follow-up window, pick up to wake, and three new sounds (2026-12-29)
+
+Status: builds, and the rules pass their checks on a computer. Never run on the board. `../mini_common/README.md` has the full description and the list of things to check.
+
+- After a spoken answer the Mini can listen by itself for 3 to 8 seconds (`self.followup.set`, off until the server sets it). A soft green ring breathes round the ear while it does. `kFollowRing` is 96 and `kFollowRingWidth` is 6 here: the ring is 48 px from its middle, and the ear's middle is 58 px from each edge.
+- Lifting the Mini lights a dim or dark screen (`self.lift.set`, on unless switched off). It uses the motion chip the way shake and tilt play does, by reading it 20 times a second. The chip's interrupt is not used: `config.h` names no pin for it.
+- The error, alert, and low battery sounds are new ones this speaker can play, in `../mini_common/sounds/`.

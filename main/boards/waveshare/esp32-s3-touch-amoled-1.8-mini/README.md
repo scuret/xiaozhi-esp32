@@ -90,3 +90,11 @@ Watch the serial log from the first start.
 19. Let a timer reach zero: the banner, the chime at the volume in use, and a tap or a button to send it away. Try it with Wi-Fi off, and check the server hears `done` when Wi-Fi is back.
 20. Forget every saved network and restart: the Mini's own Wi-Fi screen opens, and no network named `Xiaozhi-...` appears on a phone.
 21. The walkie-talkie, with a second Mini: `../mini_common/README.md` has the list. On this board look hardest at the two incoming buttons under a small finger, the big button's edge against the name and the words, and BOOT held to talk.
+
+## The follow-up window, pick up to wake, and three new sounds (2026-12-29)
+
+Status: builds, and the rules pass their checks on a computer. Never run on the board. `../mini_common/README.md` has the full description and the list of things to check.
+
+- After a spoken answer the Mini can listen by itself for 3 to 8 seconds (`self.followup.set`, off until the server sets it). A soft green ring breathes round the ear while it does. `kFollowRing` is 84 and `kFollowRingWidth` is 5 here: the ring is 42 px from its middle, and the ear's middle is 46 px from each edge, so it clears the edge by 4 px. Nobody has measured this screen's round corners.
+- Lifting the Mini lights a dim or dark screen (`self.lift.set`, on unless switched off). It uses the motion chip the way shake and tilt play does, by reading it 20 times a second. The chip's interrupt is not used: `config.h` names no pin for it.
+- The error, alert, and low battery sounds are new ones this speaker can play, in `../mini_common/sounds/`.

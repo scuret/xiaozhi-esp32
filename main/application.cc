@@ -747,6 +747,7 @@ void Application::InitializeProtocol() {
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking) {
+            speech_packets_++;
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -816,8 +817,14 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                // Mini Taco: "followup": false marks a line that must not be followed by a follow-up window.
+                bool follow_allowed = !cJSON_IsFalse(cJSON_GetObjectItem(root, "followup"));
+                Schedule([this, follow_allowed]() {
                     aborted_ = false;
+                    speech_packets_ = 0;
+                    if (speech_hooks_.start) {
+                        speech_hooks_.start(follow_allowed);
+                    }
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -825,6 +832,14 @@ void Application::InitializeProtocol() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
+                            if (speech_hooks_.end) {
+                                // Queued, so the idle state is shown first and the board decides after it.
+                                Schedule([this, packets = speech_packets_.load(), aborted = aborted_]() {
+                                    if (speech_hooks_.end) {
+                                        speech_hooks_.end(packets, aborted);
+                                    }
+                                });
+                            }
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
@@ -1084,7 +1099,10 @@ void Application::HandleStopListeningEvent() {
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
     } else if (state == kDeviceStateListening) {
-        if (protocol_) {
+        // Mini Taco: a follow-up whose "listen start" was never sent (the speaker had not finished) has nothing
+        // to stop.
+        const bool unsent = followup_.load() && !followup_open_.load();
+        if (protocol_ && !unsent) {
             protocol_->SendStopListening();
         }
         SetDeviceState(kDeviceStateIdle);
@@ -1195,6 +1213,11 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    // Mini Taco: a follow-up window lasts only as long as the listening it opened.
+    if (new_state != kDeviceStateListening) {
+        followup_ = false;
+        followup_open_ = false;
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1231,7 +1254,9 @@ void Application::HandleStateChangedEvent() {
                 // voice processing. This prevents audio truncation when STOP arrives
                 // late due to network jitter. Instead of blocking the main loop here,
                 // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
-                if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
+                // A follow-up window (Mini Taco) waits the same way: the microphone must not hear Taco's own
+                // last word.
+                if ((listening_mode_ == kListeningModeAutoStop || followup_.load()) && !audio_service_.IsPlaybackIdle()) {
                     pending_listening_start_ = true;
                 } else {
                     StartListeningAudio();
@@ -1353,8 +1378,10 @@ void Application::StartListeningAudio() {
     }
 
     // Send the start listening command
-    protocol_->SendStartListening(listening_mode_);
+    const bool followup = followup_.load();
+    protocol_->SendStartListening(listening_mode_, followup);
     audio_service_.EnableVoiceProcessing(true);
+    followup_open_ = followup;
 
     ConfigureWakeWordForListening();
 
@@ -1624,6 +1651,35 @@ void Application::StayConnected() {
         last_error_message_ = old_message;
         if (!had_error) {
             xEventGroupClearBits(event_group_, MAIN_EVENT_ERROR);
+        }
+    });
+}
+
+bool Application::StartFollowUp() {
+    if (GetDeviceState() != kDeviceStateIdle || !protocol_ || !protocol_->IsAudioChannelOpened() || mic_muted_.load()) {
+        return false;
+    }
+    // Manual mode, as after a tap: the server ends the question at a pause, and after the answer the device
+    // goes back to idle.
+    followup_ = true;
+    followup_open_ = false;
+    listening_mode_ = kListeningModeManualStop;
+    if (!SetDeviceState(kDeviceStateListening) || GetDeviceState() != kDeviceStateListening) {
+        followup_ = false;
+        return false;
+    }
+    return true;
+}
+
+void Application::PromoteFollowUp() {
+    Schedule([this]() {
+        if (!followup_.exchange(false)) {
+            return;
+        }
+        // Not open yet: the "listen start" that is still to come will be a plain one.
+        if (followup_open_.exchange(false) && GetDeviceState() == kDeviceStateListening && protocol_) {
+            protocol_->SendStopListening();
+            protocol_->SendStartListening(listening_mode_);
         }
     });
 }

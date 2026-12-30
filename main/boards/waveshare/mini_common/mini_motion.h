@@ -17,6 +17,7 @@
 
 #include "display/display.h"
 #include "mini_i2c.h"
+#include "mini_lift_logic.h"
 #include "mini_logic.h"
 
 class MiniMotion {
@@ -27,6 +28,7 @@ public:
         std::function<void()> pickup;
         std::function<void(bool down)> face_down;
         std::function<void(int deg)> lean;  // called while he is tilted; right is positive
+        std::function<void()> lift;         // picked up: still, then a push and a tilt (mini_lift_logic.h)
     };
     void Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hooks);
     // Any thread. Kept across restarts.
@@ -37,6 +39,9 @@ public:
     // Any thread. While a tilt game runs the chip is read even when shake and tilt play is switched off, and the
     // taco does not get dizzy or lean. Lying face down is still noticed.
     void SetGame(bool on) { game_ = on; }
+    // Any thread. Pick up to wake: while on, the chip is read for lifts even when shake and tilt play is off.
+    // The board keeps the setting.
+    void SetLift(bool on) { lift_on_ = on; }
     // LVGL task. How far the Mini is tipped, for the tilt games (mini::MotionSense::Tilt). False when not known.
     bool Tilt(float* right, float* down) const { return working() && sense_.Tilt(right, down); }
 
@@ -49,12 +54,14 @@ private:
     MiniI2c chip_;
     Hooks hooks_;
     mini::MotionSense sense_;
+    mini::LiftWake lift_;
     mini::MotionSense::Learned saved_;
     bool found_ = false;
     bool face_down_ = false;
     int errors_ = 0;
     std::atomic<bool> enabled_{true};
     std::atomic<bool> game_{false};
+    std::atomic<bool> lift_on_{false};
 };
 
 #endif

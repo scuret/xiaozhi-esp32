@@ -81,6 +81,10 @@ constexpr int kTimerSmallY = 58;
 // The middle of a round corner button (the timer's X, and the ear that is the "ears off" switch), from the two
 // edges it sits beside. Far enough in to clear the screen's round corners, which nobody has measured here.
 constexpr int kCornerButton = 46;
+// The follow-up window's listening mark (mini_follow.cc): a soft ring round the ear in the bottom left corner. Its
+// middle is the ear's, 46 px from each edge, so half its width must stay under that.
+constexpr int kFollowRing = 84;       // the ring's outer width; the ear inside it is 64
+constexpr int kFollowRingWidth = 5;  // the band
 
 // The walkie-talkie (mini_walkie.cc), on a screen 368 wide and 448 tall. Incoming and calling: a black band of
 // words on top, a black band of buttons at the bottom, and the taco between them at half his size (177 by 175 in

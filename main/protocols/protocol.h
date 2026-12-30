@@ -67,7 +67,9 @@ public:
     // Called in the existing application/network-send context, never a timer callback.
     virtual void ProcessPending() {}
     virtual void SendWakeWordDetected(const std::string& wake_word);
-    virtual void SendStartListening(ListeningMode mode);
+    // followup (Mini Taco): the device opened its microphone by itself after an answer. The message then carries
+    // "followup": true. Other boards never pass it, and their message is unchanged.
+    virtual void SendStartListening(ListeningMode mode, bool followup = false);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);

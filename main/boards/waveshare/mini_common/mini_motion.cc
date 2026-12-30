@@ -1,6 +1,7 @@
 #include "mini_motion.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include "mini_layout.h"
 #include "settings.h"
@@ -50,12 +51,16 @@ void MiniMotion::Tick() {
         return;
     }
     const bool game = game_;
-    if (!enabled_ && !game) {
+    const bool play = enabled_ || game;
+    const bool lift = lift_on_;
+    if (!play) {
         if (face_down_) {
             face_down_ = false;
             if (hooks_.face_down) hooks_.face_down(false);
         }
-        return;
+        if (!lift) {
+            return;
+        }
     }
     uint8_t raw[6];
     if (!chip_.Read(kAccel, raw, sizeof(raw))) {
@@ -66,6 +71,13 @@ void MiniMotion::Tick() {
     }
     errors_ = 0;
     auto axis = [&raw](int i) { return static_cast<int16_t>(raw[i] | (raw[i + 1] << 8)) / kPerG; };
+    // Pick up to wake. The board decides whether the screen may light: this only says "that was a lift".
+    if (lift && lift_.Feed(axis(0), axis(2), axis(4), esp_timer_get_time() / 1000) && hooks_.lift) {
+        hooks_.lift();
+    }
+    if (!play) {
+        return;
+    }
     // touched is always false: the mounting is fixed, so touches teach it nothing.
     auto out = sense_.Feed(axis(0), axis(2), axis(4), lv_tick_get(), false);
     if (out.face_down != face_down_) {

@@ -90,7 +90,7 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
     SendText(json);
 }
 
-void Protocol::SendStartListening(ListeningMode mode) {
+void Protocol::SendStartListening(ListeningMode mode, bool followup) {
     std::string message = "{\"session_id\":\"" + session_id_ + "\"";
     message += ",\"type\":\"listen\",\"state\":\"start\"";
     if (mode == kListeningModeRealtime) {
@@ -99,6 +99,9 @@ void Protocol::SendStartListening(ListeningMode mode) {
         message += ",\"mode\":\"auto\"";
     } else {
         message += ",\"mode\":\"manual\"";
+    }
+    if (followup) {
+        message += ",\"followup\":true";
     }
     message += "}";
     SendText(message);

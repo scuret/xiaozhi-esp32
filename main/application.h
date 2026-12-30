@@ -135,6 +135,27 @@ public:
      */
     void SetMicMuted(bool muted);
     bool MicMuted() const { return mic_muted_.load(); }
+    /**
+     * Mini Taco: the follow-up window. After an answer the Mini may open its microphone by itself for a few
+     * seconds. The board decides (mini_follow_logic.h); this is the part that needs the line and the microphone.
+     *   start: "tts start" arrived. allowed is false when it said "followup": false. Main task.
+     *   end:   "tts stop" arrived and the device is back at idle. packets is how many packets of sound the answer
+     *          held, and aborted says the child stopped it. Main task, after the idle state has been shown.
+     */
+    struct SpeechHooks {
+        std::function<void(bool allowed)> start;
+        std::function<void(int packets, bool aborted)> end;
+    };
+    void SetSpeechHooks(SpeechHooks hooks) { speech_hooks_ = std::move(hooks); }
+    // Main task. Opens the microphone for a follow-up: listening, with "followup": true on the listen start, once
+    // the speaker has finished. Only from idle with the line open. False when it did not start.
+    bool StartFollowUp();
+    // Any task. A tap or a button during a follow-up makes it an ordinary question: the server hears
+    // "listen stop" and a plain "listen start", and the microphone stays open.
+    void PromoteFollowUp();
+    // Any task. A follow-up is in hand, and its microphone is open.
+    bool FollowUpActive() const { return followup_.load(); }
+    bool FollowUpMicOpen() const { return followup_open_.load(); }
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -166,6 +187,13 @@ private:
     int64_t stay_backoff_ms_ = 0;
     // Mini Taco: "ears off".
     std::atomic<bool> mic_muted_{false};
+    // Mini Taco: the follow-up window. followup_: the listening that is starting or running was opened by the
+    // device itself. followup_open_: its "listen start" has been sent. speech_packets_: sound packets since the
+    // last "tts start".
+    SpeechHooks speech_hooks_;
+    std::atomic<bool> followup_{false};
+    std::atomic<bool> followup_open_{false};
+    std::atomic<int> speech_packets_{0};
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;
