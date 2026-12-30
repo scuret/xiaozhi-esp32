@@ -103,6 +103,9 @@ void Application::Initialize() {
 
     // Setup the display
     auto display = board.GetDisplay();
+    // Mini Taco: open the pictures here, on the main task. Otherwise the first to ask is the taco on the LVGL task,
+    // which then works out the 370 ms checksum while holding the display lock.
+    Assets::GetInstance();
     display->SetupUI();
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());

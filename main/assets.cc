@@ -334,6 +334,13 @@ bool Assets::LvglStrategy::Apply(Assets* assets, bool refresh_display_theme) {
         return true;
     }
 
+    // Mini Taco: everything below makes LVGL objects (the text font, the emoji pictures, the theme), and LVGL's
+    // memory pool has no lock of its own. This runs on the main task while the LVGL task lays out the screen, so
+    // without the display lock both could be handed the same block. On a real Mini 2.16 that crashed the program
+    // about 2.5 s after start, every start (2026-12-30). The lock is recursive, so SetTextFont and SetTheme, which
+    // take it too, are fine.
+    DisplayLockGuard lvgl_lock(display);
+
     auto& theme_manager = LvglThemeManager::GetInstance();
     auto light_theme = theme_manager.GetTheme("light");
     auto dark_theme = theme_manager.GetTheme("dark");

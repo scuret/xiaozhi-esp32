@@ -82,7 +82,7 @@ Watch the serial log from the first start.
 11. The Wi-Fi screen: every key is big enough to hit, and the password field shows the end of a long password.
 12. The alarm's clock chip keeps time over a restart, and an update over the air installs and restarts.
 13. The log line `power chip at start: ...`: with a battery plugged in it should say attached, with a level and a voltage near 3700 to 4200 mV. Unplug USB and check the level falls slowly and the low mark does not show.
-14. Ask for each game. Check the 3, 2, 1 count, that tilting right moves right and tilting toward you moves down (snake) or drops fast (Taco Stack), that a tap and a BOOT click turn the piece, that the X is easy to hit, and that the touch dot still shows over the game.
+14. Ask for each game. Check the 3, 2, 1 count, that tilting right moves right and tilting toward you moves down (snake) or drops fast (Taco Stack), holding it flat and again holding it nearly upright (tilt is in degrees from how it is held when the count ends), that a tap and a BOOT click turn the piece, that the X is easy to hit, and that the touch dot still shows over the game.
 15. Find my Taco from the admin page, on a lit, a dim, and a dark screen.
 16. A network with an "I agree" page, such as a cafe's. Nothing about sign-in pages has run on a real network.
 17. Ears off: hold the ear in the bottom left corner for one second and watch the ring fill. Then tap the taco and hold BOOT: the crossed ear shows and he does not listen. Check a quick tap on the ear does nothing, that the ear is clear of the round corner, and that it is still off after a restart.

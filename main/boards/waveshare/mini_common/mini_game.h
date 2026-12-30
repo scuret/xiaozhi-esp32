@@ -5,7 +5,9 @@
 // (no pictures, no canvas, no large memory) and steps them from one 40 ms timer on the LVGL task.
 // A game covers the taco. It ends when it is lost, when its time is up, when the child taps the X, and when the
 // board says so (PWR held, the server's stop, an alarm, a card, bedtime, face down, "off").
-// Status: builds. Never run on a board.
+// Status: builds. On the real 2.16 the first version could not be steered (2026-12-30): the chip's axes were set
+// a quarter turn off, and tilt was measured in g, which goes dead when the Mini is held upright. It now steers by
+// degrees from how the child holds it. That fix has not yet run on a board.
 #ifndef MINI_GAME_H
 #define MINI_GAME_H
 
@@ -20,7 +22,8 @@
 class MiniGame {
 public:
     struct Hooks {
-        // LVGL task. How far the Mini is tipped (MiniMotion::Tilt). False when not known.
+        // LVGL task. How the Mini is tipped, as two angles in degrees: right is the roll and down is the pitch
+        // (MiniMotion::Tilt, mini::MotionSense::Tilt). False when not known.
         std::function<bool(float* right, float* down)> tilt;
         // Display lock held. The game took the screen (true) or gave it back (false).
         std::function<void(bool on)> showing;
@@ -88,7 +91,7 @@ private:
     mini::TiltFast fast_;
     bool fast_blocked_ = false;  // after a piece lands, the fast drop waits until the Mini is tilted back
     bool turn_touch_ = false;
-    float level_right_ = 0, level_down_ = 0;  // how the child held the Mini when play began
+    float level_right_ = 0, level_down_ = 0;  // the roll and pitch, in degrees, when play began
     uint32_t phase_ms_ = 0, next_step_ms_ = 0, busy_ms_ = 0;
     int best_ = 0, score_shown_ = -1, count_shown_ = -1;
     uint8_t shown_[kMaxCells] = {};  // what the field last drew in each cell

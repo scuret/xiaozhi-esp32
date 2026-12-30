@@ -3,7 +3,9 @@
 //   "snake":  a snake that keeps moving. Tilt picks the way. Food grows it. A wall or itself ends the game.
 //   "blocks": Taco Stack, our own falling-piece puzzle. Six pieces of two, three, and four tiles on a board 8 wide and
 //             12 tall. Tilt slides the piece, tilt toward you drops it faster, a tap turns it, and full rows clear.
-// Status: tested on a computer. Never run on a board, and every speed and threshold is a starting value.
+// Status: tested on a computer. On the real 2.16 the first tilt steering (in g, not degrees) did not work held
+// upright, and the snake died before a child could steer. Both were changed on 2026-12-30 and are not yet tried on
+// the board. Every speed and threshold is a starting value.
 #ifndef MINI_GAME_LOGIC_H
 #define MINI_GAME_LOGIC_H
 
@@ -113,22 +115,44 @@ private:
 constexpr int64_t kGameIdlePauseMs = 60 * 1000;       // no tilt change and no touch for this long: pause
 constexpr int64_t kGamePausedEndMs = 3 * 60 * 1000;   // paused this long: the game ends, "interrupted"
 
-// Feed it the tilt a few times a second. True when the Mini has been moved since the last time it said so.
+// ---------- Tilt, measured from how the child holds the Mini ----------
+// The motion chip gives two angles in degrees (mini::MotionSense::Tilt in mini_logic.h): roll, how far the right
+// edge is lowered, and pitch, how far the Mini is stood up (0 on its back, 90 upright, 180 or -180 on its screen).
+// The game takes both when the countdown ends, as "level", and steers by how far they have changed since:
+//   right: the right edge is this many degrees lower than it was. Negative is the left edge.
+//   down:  the top edge has come this many degrees toward the child. Negative is tipped away.
+// Because these are angles, 20 degrees is 20 degrees whether the child plays with the Mini lying flat, halfway
+// up, or upright. The first games used the pull along each edge instead, in g, and went dead near upright.
+// An angle that steps over the join at 180 is brought back into -180 to 180.
+inline float WrapDeg(float deg) {
+    if (!(deg > -100000.f && deg < 100000.f)) {
+        return 0;  // not a number, or nonsense: no tilt
+    }
+    while (deg > 180.f) deg -= 360.f;
+    while (deg < -180.f) deg += 360.f;
+    return deg;
+}
+inline void TiltFromLevel(float roll, float pitch, float level_roll, float level_pitch, float* right, float* down) {
+    *right = WrapDeg(roll - level_roll);
+    *down = WrapDeg(pitch - level_pitch);
+}
+
+// Feed it the two angles a few times a second. True when the Mini has been moved since the last time it said so.
 class TiltWatch {
 public:
-    static constexpr float kMoved = 0.06f;  // g, about 3.5 degrees
-    bool Feed(float right, float down) {
+    static constexpr float kMoved = 3.5f;  // degrees
+    bool Feed(float roll, float pitch) {
         if (!has_) {
             has_ = true;
-            r_ = right;
-            d_ = down;
+            r_ = roll;
+            d_ = pitch;
             return false;
         }
-        if (std::fabs(right - r_) + std::fabs(down - d_) <= kMoved) {
+        if (std::fabs(WrapDeg(roll - r_)) + std::fabs(WrapDeg(pitch - d_)) <= kMoved) {
             return false;
         }
-        r_ = right;
-        d_ = down;
+        r_ = roll;
+        d_ = pitch;
         return true;
     }
 
@@ -212,8 +236,9 @@ inline GameGrid FitSnakeGrid(int screen_w, int screen_h, int inset, int top, int
 }
 
 // ---------- Tilt to a heading (snake) ----------
-// right: how far the Mini's right edge is lowered. down: how far its bottom edge (the child's side) is lowered.
-// Both in g, measured from how the child held the Mini when the game began.
+// right: how far the Mini's right edge is lowered. down: how far its top edge has come toward the child.
+// Both in degrees, measured from how the child held the Mini when the game began (TiltFromLevel).
+// Tipping the right edge down heads right. Tipping the top edge away heads up, and toward the child heads down.
 enum class Heading : int8_t { kNone = -1, kUp = 0, kRight = 1, kDown = 2, kLeft = 3 };
 inline bool Opposite(Heading a, Heading b) {
     return a != Heading::kNone && b != Heading::kNone && (static_cast<int>(a) ^ static_cast<int>(b)) == 2;
@@ -223,9 +248,9 @@ inline bool Opposite(Heading a, Heading b) {
 // flicker between two ways.
 class TiltHeading {
 public:
-    static constexpr float kOn = 0.17f;      // about 10 degrees: a tilt starts to count
-    static constexpr float kOff = 0.10f;     // about 6 degrees: a held tilt lets go
-    static constexpr float kSwitch = 0.06f;  // the other axis takes over only when this much bigger
+    static constexpr float kOn = 12.f;     // degrees: a tilt starts to count
+    static constexpr float kOff = 7.f;     // a held tilt lets go
+    static constexpr float kSwitch = 4.f;  // the other axis takes over only when this much bigger
     Heading Feed(float right, float down) {
         const float ax = std::fabs(right), ay = std::fabs(down);
         bool horizontal;
@@ -263,7 +288,9 @@ public:
     static constexpr int kMaxCells = kSnakeMaxSide * kSnakeMaxSide;
     enum class Stepped { kMoved, kAte, kOver, kFull };
 
-    // The snake starts three long in the middle row, heading right.
+    // The snake starts three long at the left end of the middle row, heading right, so it has the whole width
+    // ahead of it. With the slow first steps (step_ms) an unsteered snake on the 2.16's 12 columns lasts about
+    // 6 seconds, and on the 1.8's 10 columns about 5. It began in the middle at full pace, and lasted 2.5.
     void Start(int cols, int rows, uint32_t seed) {
         cols_ = cols < 4 ? 4 : cols > kSnakeMaxSide ? kSnakeMaxSide : cols;
         rows_ = rows < 1 ? 1 : rows > kSnakeMaxSide ? kSnakeMaxSide : rows;
@@ -272,10 +299,11 @@ public:
         first_ = 0;
         length_ = 0;
         score_ = 0;
+        steps_ = 0;
         over_ = false;
         heading_ = Heading::kRight;
         want_ = Heading::kNone;
-        const int y = rows_ / 2, x = cols_ / 2;
+        const int y = rows_ / 2, x = 2;
         for (int i = 2; i >= 0; i--) {
             Push(y * cols_ + x - i);
         }
@@ -313,6 +341,7 @@ public:
             length_--;
         }
         Push(next);
+        if (steps_ < kEaseSteps) steps_++;
         if (!eats) {
             return Stepped::kMoved;
         }
@@ -323,10 +352,14 @@ public:
         }
         return Stepped::kAte;
     }
-    // The time between two steps. It starts slow and gets a little faster with each bite.
+    // The time between two steps. Its pace starts at kStartMs and gets a little faster with each bite. The first
+    // kEaseSteps steps of a game are slower than that, to give a child time to find the tilt: kEaseStartMs, then
+    // kEaseMs less each step, until the pace takes over. A bite during them never makes a step shorter than the pace.
     uint32_t step_ms() const {
-        const int ms = kStartMs - kFasterMs * score_;
-        return static_cast<uint32_t>(ms < kFastestMs ? kFastestMs : ms);
+        int ms = kStartMs - kFasterMs * score_;
+        if (ms < kFastestMs) ms = kFastestMs;
+        const int ease = kEaseStartMs - kEaseMs * steps_;
+        return static_cast<uint32_t>(steps_ < kEaseSteps && ease > ms ? ease : ms);
     }
     int cols() const { return cols_; }
     int rows() const { return rows_; }
@@ -344,6 +377,7 @@ public:
     void SetFood(int cell) { food_ = cell; }
 
     static constexpr int kStartMs = 420, kFasterMs = 8, kFastestMs = 170;
+    static constexpr int kEaseStartMs = 750, kEaseMs = 30, kEaseSteps = 11;  // 750, 720, ... 450, then the pace
 
 private:
     void Push(int cell) {
@@ -372,17 +406,19 @@ private:
     uint8_t body_[kMaxCells] = {};  // a ring: the tail is at first_
     bool occupied_[kMaxCells] = {};
     int first_ = 0, length_ = 0, food_ = -1, score_ = 0;
+    int steps_ = 0;  // steps taken, counted only up to kEaseSteps
     bool over_ = true;
     Heading heading_ = Heading::kRight, want_ = Heading::kNone;
     GameRng rng_;
 };
 
 // ---------- Tilt for Taco Stack ----------
-// Sliding: one step when the tilt starts, a second after a longer wait, then steadily while it is held. A hard tilt
-// repeats faster. Returns -1, 0, or +1 columns to move now.
+// Both take degrees from level (TiltFromLevel), as the snake does.
+// Sliding: one step when the tilt starts (10 degrees), a second after a longer wait, then steadily while it is held
+// (it lets go under 6). A hard tilt (22 degrees) repeats faster. Returns -1, 0, or +1 columns to move now.
 class TiltSlide {
 public:
-    static constexpr float kOn = 0.16f, kOff = 0.10f, kHard = 0.38f;
+    static constexpr float kOn = 10.f, kOff = 6.f, kHard = 22.f;
     static constexpr uint32_t kFirstMs = 300, kRepeatMs = 150, kHardMs = 90;
     int Feed(float right, uint32_t now_ms) {
         const float a = std::fabs(right);
@@ -409,10 +445,11 @@ private:
     int dir_ = 0;
     uint32_t next_ = 0;
 };
-// Tilted toward the child: the piece drops fast. It lets go a little below where it starts, so it does not flutter.
+// Tilted toward the child by 14 degrees: the piece drops fast. It lets go at 9, a little below where it starts, so
+// it does not flutter.
 class TiltFast {
 public:
-    static constexpr float kOn = 0.24f, kOff = 0.16f;
+    static constexpr float kOn = 14.f, kOff = 9.f;
     bool Feed(float down) {
         on_ = down > (on_ ? kOff : kOn);
         return on_;

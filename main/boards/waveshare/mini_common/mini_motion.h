@@ -2,10 +2,11 @@
 // Shaken, the taco gets dizzy. Tilted left or right, he leans. Laid on its screen, it goes nearly dark.
 // The thinking is in mini_logic.h, which is tested on a computer. If the chip does not answer, all of this is off
 // and nothing else is affected.
-// Status: builds. The chip's settings come from its datasheet. Which way it sits on the board comes from Waveshare's
-// demos and is fixed in each board's mini_layout.h (MOTION_SCREEN_SIGN, MOTION_UP_AXIS). The first firmware learned it
-// from touches instead, and on the real board it learned the wrong axis. The fixed mounting has not yet been
-// confirmed on the board.
+// Status: builds. The chip's settings come from its datasheet. Which way it sits is fixed in each board's
+// mini_layout.h (MOTION_SCREEN_SIGN, MOTION_UP_AXIS). The first firmware learned it from touches, and on the real
+// board it learned the wrong axis. The next took it from Waveshare's demo, and on the real 2.16 that was a quarter
+// turn off: the taco leaned when the Mini was tipped toward and away. The 2.16's up axis was corrected on
+// 2026-12-30 from what the board did. Its screen sign, and both of the 1.8's numbers, are not yet confirmed.
 #ifndef MINI_MOTION_H
 #define MINI_MOTION_H
 
@@ -42,7 +43,8 @@ public:
     // Any thread. Pick up to wake: while on, the chip is read for lifts even when shake and tilt play is off.
     // The board keeps the setting.
     void SetLift(bool on) { lift_on_ = on; }
-    // LVGL task. How far the Mini is tipped, for the tilt games (mini::MotionSense::Tilt). False when not known.
+    // LVGL task. How the Mini is tipped, for the tilt games, as two angles in degrees (mini::MotionSense::Tilt):
+    // right is the roll (the right edge lower), down is the pitch (0 on its back, 90 upright). False when not known.
     bool Tilt(float* right, float* down) const { return working() && sense_.Tilt(right, down); }
 
 private:

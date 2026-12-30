@@ -37,13 +37,14 @@ Status: builds, and the logic passes its checks on a computer. Never run on the 
 - The screen dims after one quiet minute and goes dark after thirty minutes without use (`mini::ScreenSleep` in `mini_logic.h`). A touch on a dim screen only brightens it. A side button on a dim screen brightens it and does its job. A dark screen is lit only by a side button, and that press does nothing else.
 - The screen shows the build's own name, such as `2.6.0+facaa21` (`mini::BuildName`): the version, a plus, and the first seven hex digits of the program's ELF SHA-256. At an update the name comes from `firmware.name` in the server's answer, when it is there. The plain `firmware.version` is still what is compared.
 - `self.get_device_status` also carries `build` and `storage`: flash size, partition sizes, the program's length in its slot, the picture image's length, the settings store's entries, and free memory.
-- `MOTION_SCREEN_SIGN` and `MOTION_UP_AXIS` in `mini_layout.h` say how the motion chip sits on this board. It is no longer learned from touches.
+- `MOTION_SCREEN_SIGN` (1) and `MOTION_UP_AXIS` (1) in `mini_layout.h` say how the motion chip sits on this board. It is no longer learned from touches. The Mini is held with the buttons on the left, USB-C on the right, the speaker and microphone at the top, and the card slot at the bottom, and the chip's +X points to the top of the screen. `MOTION_UP_AXIS` was 3 until 2026-12-30, from Waveshare's demo, whose axes are for the board turned a quarter turn (buttons along the top). On the real board that made the taco lean left when the top edge was raised toward the owner and right when it was tipped away, and not at all when it was tipped left or right.
+- The screen sign is not yet confirmed on the board. Two things to try: tip the right edge down, and the taco should lean right. Lay the Mini on its screen for two seconds, and the screen should go nearly dark. If he leans left and it goes dark on its back instead, change `MOTION_SCREEN_SIGN` to -1.
 
 ## Mini Taco: games, battery, health, Find my Taco, and Wi-Fi sign-in pages
 
 Status: builds, and the logic passes its checks on a computer. Never run on the board. `../mini_common/README.md` has the full description.
 
-- Games on this board: Salsa Snake's field is 12 by 12 cells of 32 px, and Taco Stack's tiles are 32 px. Tilt steers. In Taco Stack a tap on the field or a BOOT click turns the piece. The volume button still changes the volume during a game. The X or a 2 second PWR hold leaves.
+- Games on this board: Salsa Snake's field is 12 by 12 cells of 32 px, and Taco Stack's tiles are 32 px. Tilt steers, measured in degrees from how the Mini is held when the 3, 2, 1 count ends, so it plays the same lying flat, halfway up, and upright (changed 2026-12-30: the first version went dead held upright). In Taco Stack a tap on the field or a BOOT click turns the piece. The volume button still changes the volume during a game. The X or a 2 second PWR hold leaves.
 - The battery mark sits under the right end of the status bar.
 
 ## Mini Taco: the visual timer, ears off, and no phone setup page

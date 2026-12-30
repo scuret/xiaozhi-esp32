@@ -326,7 +326,8 @@ void MiniGame::Tick() {
             }
             return;
         }
-        // However the child holds the Mini now is "level". Tilt is measured from here.
+        // However the child holds the Mini now is "level": lying flat, halfway up, or upright. Tilt is measured
+        // from here, in degrees (mini::TiltFromLevel).
         if (tilted) {
             level_right_ = right;
             level_down_ = down;
@@ -338,8 +339,12 @@ void MiniGame::Tick() {
         Overlay(nullptr);
         return;
     }
-    right -= level_right_;
-    down -= level_down_;
+    // From here on: degrees from level. Right edge lower is right, top edge toward the child is down.
+    if (tilted) {
+        mini::TiltFromLevel(right, down, level_right_, level_down_, &right, &down);
+    } else {
+        right = down = 0;  // the chip did not answer: steer nowhere
+    }
     if (kind_ == mini::GameKind::kSnake) {
         TickSnake(now, right, down);
     } else {

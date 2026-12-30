@@ -16,8 +16,8 @@ namespace mini {
 
 // ---------- Shake, tilt, pick-up, and face down ----------
 // Feed it the motion chip's reading about 20 times a second, in g. Face down and leaning need to know which way
-// the chip sits. The board says so once with Restore (the board's mini_layout.h holds it; on the 2.16: +Z out of the screen and +Y to
-// the top, from Waveshare's demos), and then feeds touched as false. Shake and pick-up need neither.
+// the chip sits. The board says so once with Restore (the board's mini_layout.h holds it; on the 2.16: +Z out of the screen and +X to
+// the top, seen on the real board on 2026-12-30), and then feeds touched as false. Shake and pick-up need neither.
 // It can also learn the mounting from touches: a touch while the Mini lies flat says which side is the screen, and
 // a touch while it stands upright says which way is up. The Mini did that at first and learned the wrong axis on
 // the real board, so it no longer does. The learning stays here, tested, for a board whose mounting is not known.
@@ -112,6 +112,10 @@ public:
         }
 
         Learned l = learned();
+        if (l.screen != 0 && l.up != 0) {
+            float roll;
+            TiltAngles(l, gx_, gy_, gz_, &roll, &pitch_deg_);  // keeps the last good pitch for Tilt
+        }
         // Face down: gravity pulls out through the screen, and it stays that way.
         if (l.screen != 0 && steady) {
             float out_of_screen = gz_ * l.screen;  // +1 lying on its back, -1 lying on its screen
@@ -145,20 +149,47 @@ public:
         return out;
     }
 
-    // For the tilt games: how far the Mini is tipped, from the same smoothed reading, in g (0.17 is about 10 degrees).
-    // right: the right edge is lower. down: the bottom edge is lower, which is toward a child holding it.
+    // For the tilt games: how the Mini is tipped, as two angles in degrees, from the same smoothed reading.
+    // roll: how far the right edge is lowered, -90 to 90. It is 0 when the left and right edges are level, however
+    //   far the Mini is stood up.
+    // pitch: how far the Mini is stood up. 0 lying on its back, 45 halfway, 90 standing upright, more than 90 once
+    //   the screen starts to face the floor, and 180 (or -180) on its screen. Under 0 the top edge is the low one.
+    //   It grows as the top edge comes toward a child who holds it, which is "toward me" in the games.
+    // Angles, and not the pull along each edge, because a pull is a sine: near upright it hardly changes when the
+    // Mini is tipped toward or away, and the first games went dead there. An angle changes by a degree for a
+    // degree, lying flat, halfway, or upright. The game compares these with the angles it took as "level"
+    // (mini::TiltFromLevel in mini_game_logic.h), which also handles the step from 180 to -180.
+    // On its side edge (roll past about 75 degrees) the pitch means nothing, so the last good one is given.
     // False until a reading has come and the board has said which way the chip sits.
-    bool Tilt(float* right, float* down) const {
+    bool Tilt(float* roll, float* pitch) const {
         Learned l = learned();
         if (!started_ || l.screen == 0 || l.up == 0) {
             return false;
         }
-        float ux = l.up == 1 ? 1.f : l.up == 2 ? -1.f : 0.f;
-        float uy = l.up == 3 ? 1.f : l.up == 4 ? -1.f : 0.f;
-        float rx = uy * l.screen, ry = -ux * l.screen;
+        float p = pitch_deg_;
+        TiltAngles(l, gx_, gy_, gz_, roll, &p);
+        *pitch = p;
+        return true;
+    }
+
+    // The two angles for one reading (x, y, z as the chip gives them, any length). Returns false, and leaves
+    // *pitch alone, when the pitch cannot be told: on its side edge, or with no pull at all.
+    static bool TiltAngles(Learned l, float x, float y, float z, float* roll, float* pitch) {
+        const float ux = l.up == 1 ? 1.f : l.up == 2 ? -1.f : 0.f;
+        const float uy = l.up == 3 ? 1.f : l.up == 4 ? -1.f : 0.f;
+        // right = up x out-of-screen, with out-of-screen = (0, 0, screen)
+        const float rx = uy * l.screen, ry = -ux * l.screen;
         // What the chip reads points up, so the low edge is the one the reading leans away from.
-        *right = -(gx_ * rx + gy_ * ry);
-        *down = gx_ * ux + gy_ * uy;
+        const float right_low = -(x * rx + y * ry);
+        const float up = x * ux + y * uy;
+        const float out = z * l.screen;
+        const float rest = std::sqrt(up * up + out * out);
+        *roll = (right_low == 0 && rest == 0) ? 0.f : std::atan2(right_low, rest) * 57.29578f;
+        const float len = std::sqrt(right_low * right_low + rest * rest);
+        if (len <= 0 || rest < kPitchMin * len) {
+            return false;
+        }
+        *pitch = std::atan2(up, out) * 57.29578f;
         return true;
     }
 
@@ -170,10 +201,12 @@ private:
     static constexpr float kMoveJerk = 0.12f;
     static constexpr uint32_t kFaceDownMs = 2000;
     static constexpr float kLeanDeadDeg = 8.f;
+    static constexpr float kPitchMin = 0.26f;   // of the pull must lie off the left-right line, or the pitch is not known
     static constexpr int kKnown = 3, kMaxVotes = 8;
 
     bool started_ = false;
     float gx_ = 0, gy_ = 0, gz_ = 0, px_ = 0, py_ = 0, pz_ = 0;
+    float pitch_deg_ = 0;  // the last pitch that could be told
     int hard_ = 0, moving_ = 0;
     uint32_t first_hard_ms_ = 0, last_shake_ms_ = 0, last_move_ms_ = 0, last_touch_vote_ms_ = 0, down_since_ms_ = 0;
     bool face_down_ = false;

@@ -11,12 +11,24 @@
 // How far text and buttons stay from the left and right edges, because the screen's corners are round.
 #define DISPLAY_CORNER_INSET 48
 
-// How the motion chip (QMI8658) sits on this board, from Waveshare's own demos for it: +X is the screen's right,
-// +Y is the screen's top, and +Z points out of the screen. A board that mounts the chip another way changes these.
+// How the motion chip (QMI8658) sits on this board, with the taco upright: the buttons on the left, USB-C on the
+// right, the speaker and microphone at the top, and the card slot at the bottom.
+// +X points to the top of the screen. Seen on the real board on 2026-12-30: with MOTION_UP_AXIS at 3 the taco
+// leaned left when the top edge was raised toward the owner and right when it was tipped away, and did not lean
+// when the Mini was tipped left or right. That is what a chip with +X to the top does when the firmware believes
+// +Y is the top. Shaking made him dizzy, so the chip itself works.
+// Waveshare's demo, which the 3 came from, gives +X as the screen's right and +Y as its top. Those axes are for
+// the board turned a quarter turn, with the buttons along the top. The Mini holds it the other way.
+// +Z is taken to point out of the screen (MOTION_SCREEN_SIGN 1), from the same demo. Confirmed on the real board on 2026-12-30 (right edge down, he leans right), on the
+// board. With +X to the top that puts +Y to the screen's left. To tell if the sign is wrong:
+//   - Tip the right edge down. The taco should lean right. If he leans left, the sign is wrong.
+//   - Lay the Mini on its screen for two seconds. The screen should go nearly dark. If it goes dark lying on its
+//     back instead, the sign is wrong.
+// If both say so, change MOTION_SCREEN_SIGN to -1 and leave MOTION_UP_AXIS alone.
 // MOTION_SCREEN_SIGN: +1 or -1, the sign of the chip's Z that points out of the screen.
 // MOTION_UP_AXIS: which chip axis points to the top of the screen. 1 is +X, 2 is -X, 3 is +Y, 4 is -Y.
 #define MOTION_SCREEN_SIGN 1
-#define MOTION_UP_AXIS 3
+#define MOTION_UP_AXIS 1
 
 // A bring-up aid: 1 draws a dot where each touch lands and logs it (MiniDisplay::WatchTouch). Off on this board.
 #define MINI_TOUCH_DOT 0
