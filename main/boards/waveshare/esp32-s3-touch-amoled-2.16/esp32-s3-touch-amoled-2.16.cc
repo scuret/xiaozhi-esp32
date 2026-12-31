@@ -33,7 +33,6 @@ public:
     using BoxAudioCodec::BoxAudioCodec;
     void OutputData(std::vector<int16_t>& data) override {
         TacoCharacter::HearOutput(data.data(), data.size());
-        MiniPlayLevel::Hear(data.data(), data.size());  // Mini Taco: voice interrupt needs to know how loud he is
         // Mini Taco: the bass this small speaker cannot play is taken out before the amplifier (mini_logic.h).
         high_pass_.Process(data.data(), data.size());
         BoxAudioCodec::OutputData(data);

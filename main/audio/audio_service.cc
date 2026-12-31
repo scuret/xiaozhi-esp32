@@ -86,9 +86,6 @@ void AudioService::Initialize(AudioCodec* codec) {
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
         captured_frames_.fetch_add(1);
-        if (voice_tap_) {
-            voice_tap_(data.data(), data.size(), voice_detected_);  // Mini Taco: voice interrupt
-        }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {

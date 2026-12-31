@@ -953,6 +953,27 @@ inline const char* ResetReasonName(int reason) {
     }
 }
 
+// ---------- What stops Taco while he talks ----------
+// Only a hand does (2026-12-31): the talk button, or a tap on the taco. A voice never does. Until that day a 2.16
+// kept its microphone open under the echo canceller while he answered and stopped him when a child talked over
+// him. That is gone: outside a live call the microphone is shut for as long as he talks, so nothing is heard and
+// nothing is sent.
+enum class TalkingInput { kVoice, kTap, kButton };
+enum class TalkingStop { kNothing, kStop, kStopAndListen };
+// What each does while he talks. A tap only stops him: speaking again takes a second tap or the button (the owner's
+// choice, 2026-12-31). With the ears off nothing may open the microphone: a tap still stops him, and the button does
+// nothing but show the "ears off" nudge.
+inline TalkingStop WhileTalking(TalkingInput input, bool ears_on) {
+    switch (input) {
+        case TalkingInput::kTap: return TalkingStop::kStop;
+        case TalkingInput::kButton: return ears_on ? TalkingStop::kStopAndListen : TalkingStop::kNothing;
+        default: return TalkingStop::kNothing;
+    }
+}
+// Is the microphone open while sound plays ("tts start" to "tts stop")? Only in a live walkie-talkie call, where
+// the sound is the friend's voice and the echo canceller takes it out of what is sent. Never for Taco's own voice.
+inline bool MicOpenWhileSpeaking(bool live_call) { return live_call; }
+
 // ---------- Find my Taco ----------
 constexpr int kChirpMinSeconds = 3, kChirpMaxSeconds = 30;
 constexpr uint32_t kChirpEveryMs = 1500;  // one chime this often

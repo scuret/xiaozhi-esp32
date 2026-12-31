@@ -138,15 +138,6 @@ void Application::Initialize() {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
     audio_service_.SetCallbacks(callbacks);
-    // Mini Taco: voice interrupt. While Taco talks with the microphone open, each cleaned frame goes to the board.
-    audio_service_.SetVoiceTap([this](const int16_t* pcm, size_t samples, bool vad) {
-        if (!barge_armed_.load() || !barge_hooks_.hear) {
-            return;
-        }
-        if (barge_hooks_.hear(pcm, samples, vad) && !barge_fired_.exchange(true)) {
-            Schedule([this]() { FireBarge(); });
-        }
-    });
 
     // Load local fonts, images and speech models before starting the network. A pending
     // update must finish first: these resources can reference the partition being rewritten.
@@ -312,12 +303,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            // Mini Taco, voice interrupt: while Taco talks the microphone's sound is not sent. The newest packets
-            // wait here, and go to the server only if the child's voice stops him.
-            if (barge_armed_.load()) {
-                audio_service_.TrimSendQueue(barge_hooks_.keep_packets);
-            }
-            while (auto packet = barge_armed_.load() ? nullptr : audio_service_.PopPacketFromSendQueue()) {
+            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (mic_muted_.load() || live_muted_.load()) {
                     continue;  // ears off, or a live call held on mute: nothing heard is sent
                 }
@@ -860,17 +846,13 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 // Mini Taco: "followup": false marks a line that must not be followed by a follow-up window.
                 bool follow_allowed = !cJSON_IsFalse(cJSON_GetObjectItem(root, "followup"));
-                // Mini Taco: only an answer may be stopped by voice, and "interrupt": false marks one that may not.
-                bool answer = follow_allowed && !cJSON_IsFalse(cJSON_GetObjectItem(root, "interrupt"));
-                Schedule([this, follow_allowed, answer]() {
+                // (A server from before 2026-12-31 may also send "interrupt": false. It is not read: no speech
+                // is ever stopped by a voice.)
+                Schedule([this, follow_allowed]() {
                     aborted_ = false;
                     speech_packets_ = 0;
                     if (speech_hooks_.start) {
                         speech_hooks_.start(follow_allowed);
-                    }
-                    barge_want_ = !live_call_.load() && !mic_muted_.load() && barge_hooks_.may && barge_hooks_.may(answer);
-                    if (!barge_want_) {
-                        barge_armed_ = false;
                     }
                     SetDeviceState(kDeviceStateSpeaking);
                 });
@@ -1285,23 +1267,11 @@ void Application::HandleStateChangedEvent() {
         followup_open_ = false;
     } else {
         // Mini Taco: a new listening. Whether it holds a voice is learned from here on. A microphone left open
-        // through the answer (voice interrupt) may be hearing the voice already.
+        // through a live call may be hearing a voice already.
         listen_heard_ = audio_service_.IsAudioProcessorRunning() && audio_service_.IsVoiceDetected();
         listen_end_told_ = false;
     }
-    // Mini Taco: the microphone is looked at for an interrupt only while Taco talks, and the echo canceller this
-    // code switched on goes off again at rest.
-    if (new_state != kDeviceStateSpeaking) {
-        // He was not stopped by a voice, so the microphone sound kept back while he talked is of no use. Left in
-        // the queue it would be sent as the first half second of the next question, or of the follow-up window,
-        // where the server took his leftover voice for the child's and ended the listening after it.
-        if (barge_armed_.exchange(false)) {
-            audio_service_.TrimSendQueue(0);
-        }
-    }
-    if (new_state != kDeviceStateSpeaking && new_state != kDeviceStateListening) {
-        mic_kept_open_ = false;
-    }
+    // Mini Taco: the echo canceller this code switched on for a live call goes off again at rest.
     if (mini_aec_on_ && !live_call_.load() && new_state != kDeviceStateSpeaking && new_state != kDeviceStateListening) {
         mini_aec_on_ = false;
         audio_service_.EnableDeviceAec(false);
@@ -1350,36 +1320,22 @@ void Application::HandleStateChangedEvent() {
                     StartListeningAudio();
                 }
             } else {
-                // Mini Taco: the microphone was left running through the answer (voice interrupt), and a held
-                // button ended it. Nothing above sent "listen start", so the server would never hear the
-                // question: send it here, with only fresh sound behind it.
-                if (mic_kept_open_ && protocol_) {
-                    audio_service_.TrimSendQueue(0);
-                    protocol_->SendStartListening(listening_mode_);
-                }
-                mic_kept_open_ = false;
                 ConfigureWakeWordForListening();
             }
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 
-            if (live_call_.load() || barge_want_) {
-                // Mini Taco: a live call, or an answer the child may stop by talking. The microphone stays open,
-                // with the echo canceller taking Taco's (or the friend's) voice out of it.
+            if (mini::MicOpenWhileSpeaking(live_call_.load())) {
+                // Mini Taco: a live call. The microphone stays open, with the echo canceller taking the friend's
+                // voice out of it. For Taco's own voice it is shut (the branch below): a voice never stops him.
                 mini_aec_on_ = true;
                 audio_service_.EnableDeviceAec(true);
                 if (!audio_service_.IsAudioProcessorRunning()) {
                     audio_service_.EnableVoiceProcessing(true);
                 }
                 audio_service_.EnableWakeWordDetection(false);
-                barge_fired_ = false;
-                barge_armed_ = barge_want_ && !live_call_.load();
-                barge_want_ = false;
-                mic_kept_open_ = barge_armed_.load();
-                if (!barge_armed_.load()) {
-                    audio_service_.TrimSendQueue(0);  // a live call starts with fresh sound
-                }
+                audio_service_.TrimSendQueue(0);  // a live call starts with fresh sound
             } else if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
@@ -1493,7 +1449,6 @@ void Application::StartListeningAudio() {
     const bool followup = followup_.load();
     // Only sound from now on belongs to this question: nothing older may still be waiting to be sent.
     audio_service_.TrimSendQueue(0);
-    mic_kept_open_ = false;
     protocol_->SendStartListening(listening_mode_, followup);
     audio_service_.EnableVoiceProcessing(true);
     followup_frames_at_open_ = audio_service_.captured_frames();
@@ -1600,38 +1555,12 @@ void Application::AbortSpeaking(AbortReason reason) {
     }
 }
 
-// Mini Taco, main task: the board heard a child talking over Taco. He stops, and the Mini listens as after a tap.
-void Application::FireBarge() {
-    barge_fired_ = false;
-    if (!barge_armed_.exchange(false) || GetDeviceState() != kDeviceStateSpeaking || !protocol_ ||
-        mic_muted_.load() || live_call_.load()) {
-        return;
-    }
-    ESP_LOGI(TAG, "voice interrupt: stopping the answer and listening");
-    mic_kept_open_ = false;  // this sends its own "listen start", marked as an interrupt
-    AbortSpeaking(kAbortReasonNone);
-    audio_service_.ResetDecoder();
-    audio_service_.TrimSendQueue(barge_hooks_.keep_packets);
-    listening_mode_ = kListeningModeManualStop;
-    // The microphone is already open, so the state change below sends nothing by itself.
-    protocol_->SendStartListening(kListeningModeManualStop, false, true);
-    if (!SetDeviceState(kDeviceStateListening) || GetDeviceState() != kDeviceStateListening) {
-        protocol_->SendStopListening();
-        return;
-    }
-    xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
-    if (barge_hooks_.fired) {
-        barge_hooks_.fired();
-    }
-}
-
 void Application::SetLiveCall(bool on) {
     Schedule([this, on]() {
         if (live_call_.exchange(on) == on) {
             return;
         }
         live_muted_ = false;
-        barge_armed_ = false;
         ESP_LOGI(TAG, "live call %s", on ? "on" : "off");
         if (on) {
             listening_mode_ = kListeningModeManualStop;

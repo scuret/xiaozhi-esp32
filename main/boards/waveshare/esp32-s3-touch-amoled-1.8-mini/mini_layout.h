@@ -39,7 +39,7 @@
 namespace mini_layout {
 
 // Echo cancelling. This board has one codec chip and nothing records what the speaker is sent, so it has
-// none: Taco is stopped by a tap, and its calls are one side at a time.
+// none: its calls are one side at a time. (On every board Taco is stopped by a tap or the talk button only.)
 constexpr bool kHasEchoCancel = false;
 
 // This board has BOOT and PWR only. A short click of BOOT is one step of the volume, and holding it is talking.

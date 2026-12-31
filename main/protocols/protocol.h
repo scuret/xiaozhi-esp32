@@ -69,7 +69,7 @@ public:
     virtual void SendWakeWordDetected(const std::string& wake_word);
     // followup (Mini Taco): the device opened its microphone by itself after an answer. The message then carries
     // "followup": true. Other boards never pass it, and their message is unchanged.
-    virtual void SendStartListening(ListeningMode mode, bool followup = false, bool interrupt = false);
+    virtual void SendStartListening(ListeningMode mode, bool followup = false);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);

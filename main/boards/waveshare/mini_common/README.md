@@ -13,7 +13,7 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
 - `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_follow.*`, `mini_hop.*`, `mini_offline.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`, `mini_barge_logic.h`, `mini_radio_logic.h`, `mini_hmm_logic.h`, `mini_hop_logic.h`, `mini_offline_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks them all on a computer (966 checks).
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`, `mini_radio_logic.h`, `mini_hmm_logic.h`, `mini_hop_logic.h`, `mini_offline_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks them all on a computer (905 checks).
 - `sounds/`: three alert sounds that take the place of the stock ones in a Mini build, and the two stored hums. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes them.
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
@@ -91,7 +91,7 @@ A switch that shuts the microphone. It is a small ear in the bottom left corner 
 - **The gesture.** Hold a finger on the ear for one second. A white ring fills round the ear while the finger is down, and at one second the switch flips, a sound plays, and a large ear shows in the middle of the screen with "Ears off" or "Ears on". Letting go early, a tap, a brush, or a finger that slides off does nothing. The same hold switches the ears on again.
 - **Why this gesture.** A tap would be too easy to hit by accident beside a taco that is tapped all day. A tap with a "sure?" question needs reading. A side button is not free on the 1.8. A one second hold on a fixed spot works on both boards, a small child can do it, and the story, the cards, the Wi-Fi screen, and the games all cover the ear, so it can only be reached from the taco's own screen.
 - **Ears off.** The ear is a tomato red disc with a white ear and a line through it, and it stays that way beside the taco. Every try to talk (a tap on the taco, a BOOT hold) shows the large crossed ear again, so the child sees why nothing happened. All of it is drawn from arcs and lines. There are no new pictures.
-- **What still works.** Cards, Taco says, stories, the alarm, timers, games, the volume, and Find my Taco. A tap still stops him talking.
+- **What still works.** Cards, Taco says, stories, the alarm, timers, games, the volume, and Find my Taco. A tap still stops him talking (and with the ears off it opens nothing).
 - **Kept.** In the settings store (`muted`), and applied at the start before anything can listen.
 - **The server.** `self.mute.set {muted}` is the same switch. `self.get_device_status` carries `muted`. `notifications/mute {muted}` is sent when the switch on the screen changes it, and waits for the line to open if it is closed. A change made by the tool is not sent back.
 
@@ -348,11 +348,13 @@ The stock error sound (`exclamation`), server alert sound (`vibration`), and low
 
 ## Voice interrupt, live calls, and the motion reading (2026-12-30)
 
+**Voice interrupt was removed on 2026-12-31.** A voice never stops Taco now, on any board. Everything in this section about voice interrupt, `mini_barge_logic.h`, `self.interrupt.set`, `notifications/interrupt`, and the `interrupt` field describes code that is gone. It is kept as history. Live calls and the motion reading are unchanged. See "A voice never stops Taco" at the end of this file.
+
 The first build with these features installed and started on a real 2.16 on 2026-12-30. Talking over Taco did nothing there, and the server saw no attempt. The voice interrupt below is the rule and the numbers as changed that evening, and the changed version has not run on a board. Live calls and the motion reading have not been tried on a board. Every number is a starting value.
 
-Both features need echo cancelling, and only the 2.16 has it: its second codec chip (ES7210) records what the speaker is sent, and Espressif's canceller takes that out of the microphone. Each board's `mini_layout.h` says so with `kHasEchoCancel` (2.16 true, 1.8 false). A board without it registers neither tool below, and that is how the server knows. Nothing about the 1.8 changes.
+Both features needed echo cancelling (live calls still do), and only the 2.16 has it: its second codec chip (ES7210) records what the speaker is sent, and Espressif's canceller takes that out of the microphone. Each board's `mini_layout.h` says so with `kHasEchoCancel` (2.16 true, 1.8 false). A board without it registers neither tool below, and that is how the server knows. (Since 2026-12-31 no board registers `self.interrupt.set`. A 2.16 still registers `self.walkie.live`.) Nothing about the 1.8 changes.
 
-### Voice interrupt
+### Voice interrupt (removed 2026-12-31)
 
 While Taco speaks an ordinary answer, the microphone stays open with the canceller on. The cleaned sound is looked at on the Mini and sent nowhere. When `mini_barge_logic.h` says a child is talking, the Mini:
 
@@ -398,13 +400,15 @@ A call between two Minis that both have echo cancelling is live: both talk and h
 - Live: the server holds one `tts start` open for the whole call. The Mini stays "speaking", plays the friend, and sends its microphone the whole time as plain sound, with no `listen start` and no `talk_start`. `self.walkie.floor` is ignored.
 - The screen says "Live call. Hold to mute", with the same red End. Holding the big button (or BOOT) mutes this side and the line reads "Muted. Let go to talk". The mute is local: packets are dropped on the Mini, and nothing is sent to say so.
 - `self.walkie.live {on: false}` goes back to one side at a time. `self.walkie.close` ends a live call like any other.
-- The voice interrupt is off during a call.
+- The voice interrupt is off during a call. (Removed 2026-12-31: there is none at any time.)
 
 ### The motion reading in the health report
 
 `health.motion` in the status report: `ok`, `errors` (failed reads in a row, 0 to 20), `x`, `y`, `z` in g, `roll` and `pitch` in degrees, `lean` in whole degrees, `face_down`, and the board's `up_axis` and `sign` (`MOTION_UP_AXIS`, `MOTION_SCREEN_SIGN`). `MotionHealthJson` in `mini_logic.h` writes it, and the computer checks cover its exact shape. With shake play and pick up to wake both off, the chip is still read about once a second so the reading is never stale.
 
 ### Check these on real 2.16s
+
+Items 1 to 6 were for the voice interrupt, removed 2026-12-31. Skip them. Items 7 to 10 stand.
 
 1. Ask for a long answer and say "Taco, stop" or a new question over it at arm's length, at volume 3 and at volume 5. He should stop within half a second and answer the new question. Read the `voice interrupt:` lines for the levels.
 2. Let him talk through a long answer in a quiet room and say nothing. He must never stop by himself. If he does, the canceller leaves more of his voice than the numbers assume: have the server raise `over_db` or `min_db`.
@@ -542,7 +546,7 @@ start. After that a click is one volume step and a hold opens the menu, which ha
 
 ### What the checks prove
 
-`firmware/test/run_mini_logic.sh` in the minitaco repo: 966 checks, 116 of them for these three headers. They cover
+`firmware/test/run_mini_logic.sh` in the minitaco repo: 966 checks (905 since voice interrupt went on 2026-12-31), 116 of them for these three headers. They cover
 every reason a hum must not play; made-up hop traces (clean hops at four paces, read every 20 and every 50 ms, small
 hops, high jumps, walking, two kinds of shaking, tilting, a set-down, a pick-up, a drop, a long fall, a soft catch, a
 gap in the readings, and a mix); the count's start, target, time, and note; and the offline link, menu, chimes,
@@ -567,3 +571,80 @@ traces are a guess at what the chip reports.
    about eight minutes after the last use (three minutes, then the power timer's five).
 
 The log line for the link is `link: no Wi-Fi`, `link: no server`, or `link: online`.
+
+## A voice never stops Taco (2026-12-31)
+
+The owner's rule: the only ways to stop Taco while he talks are the talk button and a tap on the screen. Voice
+interrupt, added the day before for the 2.16, is removed.
+
+Built and checked on a computer. It has not run on a board.
+
+### What was removed
+
+- `mini_barge_logic.h` and its 79 checks: the level meter, the leftover-voice estimate, the tuning numbers, the
+  lock after two empty interrupts, and the note.
+- In `mini_board.h`: the tool `self.interrupt.set`, the note `notifications/interrupt`, the `interrupt` field of
+  the status report, the `interrupt` setting, and the speaker level meter that fed the decision.
+- In `application.*`: the hooks, the open microphone while he answers, the sound kept back for the first word, and
+  `listen start` with `"interrupt": true`. In `audio_service.*`: the tap on the cleaned microphone.
+- `"interrupt": false` on a `tts start` is no longer read. `"followup": false` is, as before.
+
+So while Taco's own voice plays, the microphone path is shut, the echo canceller is off, nothing is listened to,
+and nothing is sent. That is how the 1.8 has always worked, and how the 2.16 worked before 2026-12-30.
+
+### What was kept
+
+- **Live calls**, exactly as they were. In a live call the microphone stays open under the echo canceller while
+  the friend's voice plays. `mini::MicOpenWhileSpeaking` in `mini_logic.h` is the one place that says so: true in a
+  live call, false for anything else.
+- **The follow-up window** ("listen only after Taco asks a question"), the stored hum, the hop counter, and
+  offline. None of them used the removed code.
+- `kHasEchoCancel` in each board's `mini_layout.h`. It now decides one thing: whether `self.walkie.live` is listed.
+- `AudioService::TrimSendQueue` (a live call and every new question start with fresh sound) and
+  `IsDeviceAecRunning` (unused now, and harmless).
+
+### What stops him
+
+`mini::WhileTalking` in `mini_logic.h` is the table:
+
+| While he talks | Ears on | Ears off |
+|---|---|---|
+| A voice | nothing | nothing |
+| A tap on the taco | stops him (a second tap starts a question) | stops him |
+| The talk button, held | stops him and listens while it is held | nothing (the "ears off" nudge) |
+
+- **The button** has always worked this way: `StartHoldTalk` asks the application to listen, and from "speaking"
+  the application sends `abort` and then `listen start`.
+- **The tap is as it was.** A tap while he talks only stops him, and a second tap starts a question (the owner's
+  choice). `WhileTalking` returns `kStop` for a tap; `OnTacoTap` asks it.
+- A game, a call, and a dark or dim screen still take the tap first, as before.
+- Holding PWR to switch off, an alarm, a card, and the server's own `tts stop` still end his speech. None of them is
+  a voice.
+
+### What the server sees
+
+- No Mini lists `self.interrupt.set`. A server from before this day takes a Mini without it for one that cannot be
+  interrupted by voice (it is what the 1.8 has always looked like), never calls the tool, and does not tell the
+  child "you can stop me by talking". That is why the tool was removed and not kept as a switch that does nothing:
+  the old server reads the tool's name as the ability.
+- The status report has no `interrupt` field, `notifications/interrupt` is never sent, and no `listen start`
+  carries `"interrupt": true`.
+- A 2.16 still lists `self.walkie.live`. A server that recognised the 2026-12-30 firmware by both tools together
+  must now recognise it by `self.walkie.live` alone.
+- Firmware built on 2026-12-30 still has the voice interrupt and switches it on by itself. Until such a Mini is
+  updated, only the server can switch it off there: `self.interrupt.set {on: false}`.
+- A setting named `interrupt` may be left in the settings store of a board that ran the older firmware. Nothing
+  reads it.
+
+### Check these on a real board
+
+1. Ask for a long answer and talk over him, loudly, for its whole length. He finishes. The server log shows no
+   sound from the Mini and no `listen start` until he is done.
+2. Ask for a long answer and tap the taco. He stops at once and nothing listens. Tap again and ask a question: he
+   answers it.
+3. Ask for a long answer and hold the talk button. He stops, and the question is sent when the button is let go.
+4. Ears off, then have the server speak (a reminder or Taco says): a tap stops him and nothing listens. The button
+   shows the nudge.
+5. On the 2.16, watch his lips and listen to his voice in a long answer. With the canceller no longer running
+   while he talks there should be no stutter that was not there before 2026-12-30.
+6. A live call between two 2.16s: both sides talk and hear at once, as before. Hang up, then ask Taco a question.

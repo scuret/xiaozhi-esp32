@@ -40,7 +40,6 @@
 #include "mini_timer.h"
 #include "mini_mute.h"
 #include "mini_walkie.h"
-#include "mini_barge_logic.h"
 #include "mini_hmm_logic.h"
 #include "mini_hop.h"
 #include "mini_offline.h"
@@ -797,28 +796,6 @@ static_assert(ESP_RST_POWERON == 1 && ESP_RST_SW == 3 && ESP_RST_PANIC == 4 && E
               ESP_RST_TASK_WDT == 6 && ESP_RST_WDT == 7 && ESP_RST_DEEPSLEEP == 8 && ESP_RST_BROWNOUT == 9,
               "esp_reset_reason_t changed: update mini::ResetReasonName");
 
-// Mini Taco: how loud the speaker is being driven right now, for the voice interrupt (mini_barge_logic.h). The
-// board's codec class gives it the sound on its way out, and the audio task asks.
-class MiniPlayLevel {
-public:
-    // The codec's output task.
-    static void Hear(const int16_t* pcm, size_t samples) {
-        const float db = mini::LevelDb(pcm, samples, 4);  // every fourth sample is plenty for a level
-        const int64_t now = esp_timer_get_time() / 1000;
-        std::lock_guard<std::mutex> lock(Mutex());
-        Hold().Feed(db, now);
-    }
-    // Any task.
-    static float Now(int64_t now_ms) {
-        std::lock_guard<std::mutex> lock(Mutex());
-        return Hold().Now(now_ms);
-    }
-
-private:
-    static std::mutex& Mutex() { static std::mutex m; return m; }
-    static mini::LevelHold& Hold() { static mini::LevelHold h; return h; }
-};
-
 class MiniTacoBoard : public WifiBoard {
 protected:
     i2c_master_bus_handle_t i2c_bus_;
@@ -919,18 +896,6 @@ protected:
     // lift_unused_: lifts in a row that lit the screen with no touch or button after them. lift_lit_: the screen
     // was last lit by a lift, and nobody has touched the Mini since.
     std::atomic<bool> lift_on_{true};
-    // Mini Taco: voice interrupt (mini_barge_logic.h). Only on a board with echo cancelling. Kept in the settings
-    // store ("interrupt"), on unless switched off. speech_answer_: the speech in hand is an ordinary answer.
-    std::atomic<bool> interrupt_on_{true};
-    std::mutex barge_mutex_;
-    mini::BargeIn barge_;         // guarded by barge_mutex_
-    mini::BargeGuard barge_guard_;  // guarded by barge_mutex_
-    bool speech_answer_ = false;  // main task
-    // For the note to the server after each answer (main task, except barge_aec_, which the audio task writes).
-    bool barge_asked_ = false;        // the application asked whether this speech may be stopped by voice
-    bool barge_was_armed_ = false;    // and the answer was yes
-    const char* barge_why_ = "";      // the one word for why not
-    std::atomic<bool> barge_aec_{false};  // the echo canceller was running at the last frame looked at
     std::atomic<int> lift_unused_{0};
     std::atomic<bool> lift_lit_{false};
     // Mini Taco: Find my Taco.
@@ -1183,82 +1148,6 @@ protected:
     void HandUsed() {
         lift_unused_ = 0;
         lift_lit_ = false;
-        std::lock_guard<std::mutex> lock(barge_mutex_);
-        barge_guard_.Touch();  // someone is really there: voice interrupt may be tried again
-    }
-
-    // ---- Voice interrupt ----
-    // Main task, as an answer starts. True: the microphone stays open while he talks, and a child's voice may
-    // stop him. The first thing in the way is the reason in the log.
-    bool BargeMay(bool answer) {
-        mini::BargeBlock block;
-        block.no_echo_cancel = !mini_layout::kHasEchoCancel;
-        block.setting_off = !interrupt_on_;
-        block.marked = !answer;
-        block.ears_off = muted_;
-        block.off = off_;
-        block.chirp = chirping_;
-        block.face_down = face_down_;
-        if (!block.no_echo_cancel && !block.setting_off && !block.marked) {
-            DisplayLockGuard lock(display_);
-            block.alarm = alarm_.showing();
-            auto& timer = display_->timer();
-            block.timer_up = timer.chiming() || timer.done();
-            block.game = display_->game().showing() || display_->hop().showing();
-            block.call = display_->walkie().active() || display_->walkie().showing();
-            block.bedtime = display_->bedtime();
-            block.card = display_->cards().Showing();
-            block.wifi = display_->wifi().IsOpen();
-        }
-        std::lock_guard<std::mutex> lock(barge_mutex_);
-        block.locked = barge_guard_.locked();
-        barge_asked_ = true;
-        barge_aec_ = false;
-        if (const char* why = mini::WhyNoBarge(block)) {
-            if (!block.no_echo_cancel && !block.setting_off && !block.marked) {
-                ESP_LOGI(TAG, "voice interrupt: not for this answer (%s)", why);
-            }
-            barge_was_armed_ = false;
-            barge_why_ = mini::WhyNoBargeWord(block);
-            barge_.Stop();
-            return false;
-        }
-        barge_was_armed_ = true;
-        barge_why_ = "";
-        barge_.Start(NowMs());
-        return true;
-    }
-    // Main task, barge_mutex_ held. Tells the server what was measured during the answer that just ended or was
-    // stopped: numbers and one fixed word, never sound (mini::BargeNoteJson). One try on a real board then shows
-    // whether the interrupt was armed, how loud a voice was against his own, and which number is in the way.
-    void SendBargeNote() {
-        // Not asked at all: the application had the ears off or a live call on.
-        const bool armed = barge_asked_ && barge_was_armed_;
-        const std::string json = mini::BargeNoteJson(barge_, armed, barge_asked_ ? barge_why_ : "ears", barge_aec_.load());
-        barge_asked_ = false;
-        if (cJSON* params = cJSON_Parse(json.c_str())) {
-            SendNote("notifications/interrupt", params);
-        }
-    }
-    // Audio task, for each 60 ms of cleaned microphone sound while he talks. Levels only: no sound is kept.
-    bool BargeHear(const int16_t* pcm, size_t samples, bool vad) {
-        const int64_t now = NowMs();
-        const float mic_db = mini::LevelDb(pcm, samples, 2);
-        const float play_db = MiniPlayLevel::Now(now);
-        barge_aec_ = Application::GetInstance().GetAudioService().IsDeviceAecRunning();
-        std::lock_guard<std::mutex> lock(barge_mutex_);
-        return barge_.Feed(now, static_cast<int>(samples / 16), mic_db, play_db, vad);
-    }
-    // Main task. He was stopped by a voice and the Mini is listening.
-    void BargeFired() {
-        {
-            std::lock_guard<std::mutex> lock(barge_mutex_);
-            barge_guard_.Fired();
-            ESP_LOGI(TAG, "voice interrupt: a voice stopped him (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
-                     barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
-            SendBargeNote();
-        }
-        MarkBusy();
     }
 
     // LVGL task, display lock held. The motion chip saw a lift. A dim or dark screen lights, as it does for a
@@ -1302,26 +1191,6 @@ protected:
     // Main task. "tts stop" arrived and the Mini is back at rest: open the window, or say in the log why not.
     void OnSpeechEnd(int packets, bool aborted, bool asked) {
         auto& app = Application::GetInstance();
-        {
-            // Voice interrupt: what was learned in this answer, for tuning from the log, and whether the last
-            // interrupt held any words.
-            std::lock_guard<std::mutex> barge_lock(barge_mutex_);
-            if (barge_.armed()) {
-                ESP_LOGI(TAG, "voice interrupt: not needed (%d frames heard, %d counted, loudest %.0f dB, his own voice left over %.0f dB under what is played)",
-                         barge_.frames(), barge_.voiced_frames(), barge_.loudest_db(), -barge_.leak_db());
-                barge_.Stop();
-            }
-            // An answer on a board that can be interrupted: the server is told what was measured, armed or not.
-            // A line that is not an answer (the hmm, a notice) says nothing.
-            if (mini_layout::kHasEchoCancel && speech_answer_ && packets >= mini::kFollowMinPackets) {
-                SendBargeNote();
-            }
-            const bool was_locked = barge_guard_.locked();
-            barge_guard_.SpeechEnded(speech_answer_, packets);
-            if (barge_guard_.locked() && !was_locked) {
-                ESP_LOGI(TAG, "voice interrupt: two in a row held no words. Off until the Mini is touched.");
-            }
-        }
         mini::FollowBlock why = mini::FollowBlock::kNone;
         bool open;
         {
@@ -2405,7 +2274,8 @@ protected:
     }
 
     // Mini Taco: a tap on the taco starts a question, and the server ends it after a pause. A tap while he listens
-    // sends the question now, and a tap while he talks stops him.
+    // sends the question now. A tap while he talks only stops him, and the held talk button stops him and listens: a hand
+    // is the only thing that stops him (mini::WhileTalking).
     void OnTacoTap() {
         auto& app = Application::GetInstance();
         if (!ScreenLit() || display_->game().showing() || display_->walkie().showing()) {
@@ -2440,7 +2310,11 @@ protected:
                 app.StopListening();
                 break;
             case kDeviceStateSpeaking:
-                app.Schedule([]() { Application::GetInstance().AbortSpeaking(kAbortReasonNone); });
+                if (mini::WhileTalking(mini::TalkingInput::kTap, EarsOn()) == mini::TalkingStop::kStopAndListen) {
+                    app.StartListening();  // from "speaking" this sends "abort" and then listens
+                } else {
+                    app.Schedule([]() { Application::GetInstance().AbortSpeaking(kAbortReasonNone); });
+                }
                 break;
             default:
                 break;
@@ -2533,58 +2407,8 @@ protected:
         SendNote("notifications/card", params);
     }
 
-    // Its own function, so its many properties do not sit in InitializeTools' stack frame.
-    __attribute__((noinline)) void AddInterruptTool(McpServer& mcp_server) {
-        // The numbers are the server's to tune without a new build. Each has a wide range here and is brought
-        // inside its own in mini::BargeTuned. They are not kept: the server sends them each time it connects.
-        const mini::BargeTuning d;
-        const struct { const char* name; int start, lo, hi; } numbers[] = {
-            {"min_db", d.min_db, -200, 200}, {"over_db", d.over_db, -200, 200},
-            {"sustain_ms", d.sustain_ms, 0, 100000}, {"gap_ms", d.gap_ms, 0, 100000}, {"settle_ms", d.settle_ms, 0, 100000},
-            {"leak_start_db", d.leak_start_db, -200, 200}, {"leak_rise", d.leak_rise, -200, 200},
-            {"leak_fall", d.leak_fall, -200, 200}, {"leak_floor_db", d.leak_floor_db, -200, 200},
-        };
-        // Added one at a time: ten properties built in one expression need more stack than a function may have.
-        PropertyList list;
-        list.AddProperty(Property("on", kPropertyTypeBoolean));
-        for (const auto& n : numbers) {
-            list.AddProperty(Property(n.name, kPropertyTypeInteger, n.start, n.lo, n.hi));
-        }
-        list.AddProperty(Property("vad", kPropertyTypeBoolean, d.need_vad));
-        mcp_server.AddTool("self.interrupt.set",
-            "Switch voice interrupt on or off: while Taco talks the Mini listens, and a child who starts talking "
-            "stops him. on is kept across restarts. The other numbers tune the decision until the next restart: "
-            "min_db and over_db (how loud a voice must be, and how far above Taco's own leftover voice), "
-            "sustain_ms and gap_ms (how long, and the longest gap), settle_ms, vad (the voice detector must agree), "
-            "leak_start_db, leak_rise, leak_fall, leak_floor_db. One left out goes back to its starting value.",
-            list,
-            [this](const PropertyList& properties) {
-                bool on = properties["on"].value<bool>();
-                if (interrupt_on_.exchange(on) != on) {
-                    Settings("charm", true).SetBool("interrupt", on);
-                    ESP_LOGI(TAG, "voice interrupt %s", on ? "on" : "off");
-                }
-                mini::BargeTuning t;
-                t.min_db = properties["min_db"].value<int>();
-                t.over_db = properties["over_db"].value<int>();
-                t.sustain_ms = properties["sustain_ms"].value<int>();
-                t.gap_ms = properties["gap_ms"].value<int>();
-                t.settle_ms = properties["settle_ms"].value<int>();
-                t.need_vad = properties["vad"].value<bool>();
-                t.leak_start_db = properties["leak_start_db"].value<int>();
-                t.leak_rise = properties["leak_rise"].value<int>();
-                t.leak_fall = properties["leak_fall"].value<int>();
-                t.leak_floor_db = properties["leak_floor_db"].value<int>();
-                std::lock_guard<std::mutex> lock(barge_mutex_);
-                barge_.Tune(t);
-                const mini::BargeTuning& u = barge_.tuning();
-                ESP_LOGI(TAG, "voice interrupt numbers: min %d dB, over %d dB, sustain %d ms, gap %d ms, settle %d ms, vad %d, leak start %d rise %d fall %d floor %d",
-                         u.min_db, u.over_db, u.sustain_ms, u.gap_ms, u.settle_ms, u.need_vad ? 1 : 0, u.leak_start_db, u.leak_rise, u.leak_fall, u.leak_floor_db);
-                return true;
-            });
-    }
-
-    // The stored "hmm" and the hop counter. Their own function, for the same reason.
+    // The stored "hmm" and the hop counter. Their own function, so their properties do not sit in InitializeTools'
+    // stack frame.
     __attribute__((noinline)) void AddHmmAndHopTools(McpServer& mcp_server) {
         mcp_server.AddTool("self.hmm.set",
             "Switch the Mini's own short \"hmm\" on or off: a soft stored hum (not Taco's voice) the moment a question "
@@ -3169,7 +2993,6 @@ protected:
                     }
                     return true;
                 });
-            AddInterruptTool(mcp_server);
             AddHmmAndHopTools(mcp_server);
         }
         mcp_server.AddTool("self.walkie.close",
@@ -3222,7 +3045,6 @@ protected:
             SetFollowSeconds(settings.GetInt("followup", 0), false);
             lift_on_ = settings.GetBool("lift", true);
             motion_.SetLift(lift_on_);
-            interrupt_on_ = settings.GetBool("interrupt", true);
             volume_cap_ = settings.GetInt("vol_cap", 0);
             // Ears off survives a restart. The microphone is shut here, before anything can listen.
             if (settings.GetBool("muted", false)) {
@@ -3246,20 +3068,11 @@ protected:
             [this](bool heard, bool followup, bool by_server) { OnListenEnd(heard, followup, by_server); });
         Application::GetInstance().SetSpeechHooks({
             .start = [this](bool allowed) {
-                speech_answer_ = allowed;
                 std::lock_guard<std::mutex> lock(follow_mutex_);
                 follow_.SpeechStart(allowed);
             },
             .end = [this](int packets, bool aborted, bool asked) { OnSpeechEnd(packets, aborted, asked); },
         });
-        if (mini_layout::kHasEchoCancel) {
-            Application::GetInstance().SetBargeHooks({
-                .may = [this](bool answer) { return BargeMay(answer); },
-                .hear = [this](const int16_t* pcm, size_t samples, bool vad) { return BargeHear(pcm, samples, vad); },
-                .fired = [this]() { BargeFired(); },
-                .keep_packets = mini::kBargeKeepPackets,
-            });
-        }
         ESP_LOGI(TAG, "start number %d, after: %s", boots_, mini::ResetReasonName(static_cast<int>(esp_reset_reason())));
         WifiManager::GetInstance().SetConnectFailedCallback([this](const std::string& ssid, int reason, bool chosen) {
             display_->wifi().OnConnectFailed(ssid, reason, chosen);
@@ -3328,10 +3141,7 @@ public:
         // The follow-up window's length in seconds (0 is off), and pick up to wake.
         cJSON_AddNumberToObject(root, "followup_s", follow_seconds_.load());
         cJSON_AddBoolToObject(root, "wake_on_lift", lift_on_.load());
-        // Voice interrupt, on a board that can do it. A board that cannot says nothing.
-        if (mini_layout::kHasEchoCancel) {
-            cJSON_AddBoolToObject(root, "interrupt", interrupt_on_.load());
-        }
+        // (No interrupt field: since 2026-12-31 no Mini can be stopped by a voice, and one that cannot says nothing.)
         {
             std::string timer_id;
             int left_s = 0;
