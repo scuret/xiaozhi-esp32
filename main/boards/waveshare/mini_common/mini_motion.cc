@@ -1,5 +1,7 @@
 #include "mini_motion.h"
 
+#include <cmath>
+
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -36,7 +38,16 @@ void MiniMotion::Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hook
     sense_.Restore(saved_);
     ESP_LOGI(TAG, "Motion chip found. Fixed mounting: screen side %d, up axis %d.", saved_.screen, saved_.up);
     DisplayLockGuard lock(display);
-    lv_timer_create([](lv_timer_t* t) { static_cast<MiniMotion*>(lv_timer_get_user_data(t))->Tick(); }, kTickMs, this);
+    timer_ = lv_timer_create([](lv_timer_t* t) { static_cast<MiniMotion*>(lv_timer_get_user_data(t))->Tick(); }, kTickMs, this);
+}
+
+// Display lock held.
+void MiniMotion::SetHop(bool on) {
+    if (hop_.exchange(on) == on || timer_ == nullptr) {
+        return;
+    }
+    slow_ms_ = 0;
+    lv_timer_set_period(timer_, on ? mini::kHopReadMs : kTickMs);
 }
 
 void MiniMotion::SetEnabled(bool on) {
@@ -51,7 +62,8 @@ void MiniMotion::Tick() {
         return;
     }
     const bool game = game_;
-    const bool play = enabled_ || game;
+    const bool hop = hop_;
+    const bool play = enabled_ || game || hop;
     const bool lift = lift_on_;
     if (!play) {
         if (face_down_) {
@@ -75,6 +87,16 @@ void MiniMotion::Tick() {
     }
     errors_ = 0;
     auto axis = [&raw](int i) { return static_cast<int16_t>(raw[i] | (raw[i + 1] << 8)) / kPerG; };
+    if (hop) {
+        const float x = axis(0), y = axis(2), z = axis(4);
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (hooks_.hop) hooks_.hop(std::sqrt(x * x + y * y + z * z), now_ms);
+        // The readers below were written for one reading every 50 ms, and keep that pace.
+        if (now_ms - slow_ms_ < static_cast<int64_t>(kTickMs) - 5) {
+            return;
+        }
+        slow_ms_ = now_ms;
+    }
     // Pick up to wake. The board decides whether the screen may light: this only says "that was a lift".
     if (lift && lift_.Feed(axis(0), axis(2), axis(4), esp_timer_get_time() / 1000) && hooks_.lift) {
         hooks_.lift();
@@ -90,7 +112,7 @@ void MiniMotion::Tick() {
         face_down_ = out.face_down;
         if (hooks_.face_down) hooks_.face_down(face_down_);
     }
-    if (face_down_ || game) {
+    if (face_down_ || game || hop) {
         return;
     }
     if (out.shake && hooks_.shake) hooks_.shake();

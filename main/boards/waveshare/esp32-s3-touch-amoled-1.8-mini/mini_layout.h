@@ -112,6 +112,31 @@ constexpr int kWalkieEndW = 196;         // End runs from 354 to 426, 68 px unde
 constexpr int kWalkieEndH = 72;
 constexpr int kWalkieEndBottom = 22;
 
+// The hop counter (mini_hop.cc), on a screen 368 wide and 448 tall. The ring is 336 across with a 16 px band, its
+// middle 8 px below the screen's, so its top is 64 px down. The count is one or two digits drawn from bars,
+// 132 px tall: two of them are 170 px wide, and their corners are 118 px from the ring's middle, inside the
+// 152 px the band leaves. The goal ("of 10") is one line under the number. Never seen on a real 1.8.
+constexpr int kHopRing = 336;         // the ring's outer width
+constexpr int kHopRingWidth = 16;     // the band
+constexpr int kHopRingDown = 8;       // the ring's middle, below the screen's
+constexpr int kHopDigitH = 132;       // one digit
+constexpr int kHopDigitW = 74;
+constexpr int kHopDigitBar = 20;      // how thick its bars are
+constexpr int kHopDigitGap = 22;      // between two digits
+constexpr int kHopNumberUp = 16;      // the number's middle, above the ring's
+constexpr int kHopGoalGap = 32;       // from the number's foot to the middle of the goal's line
+
+// Offline (mini_offline.cc). The mark sits where the timer's small ring goes (kTimerSmallX, kTimerSmallY). The
+// menu's four tiles are 150 by 140 (about 12 by 11 mm) with 16 px between them, and kTouchSlop more round each:
+// 316 by 296 in all, from 110 to 406 px down. The mark is drawn again above them, half as big again.
+constexpr int kOfflineMarkW = 40;
+constexpr int kOfflineMarkH = 34;
+constexpr int kOfflineTop = 44;       // the top of the menu's own mark
+constexpr int kOfflineTileW = 150;
+constexpr int kOfflineTileH = 140;
+constexpr int kOfflineTileGap = 16;
+constexpr int kOfflineGridDown = 34;  // the tiles' middle, below the screen's
+
 }  // namespace mini_layout
 
 #endif

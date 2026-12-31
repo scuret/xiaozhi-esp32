@@ -865,7 +865,17 @@ bool AudioService::IsPlaybackIdle() {
     return IsPlaybackDrainedLocked();
 }
 
+void AudioService::PlaySoundKept(const std::string_view& ogg, int keep_ms) {
+    keep_sound_until_us_ = esp_timer_get_time() + static_cast<int64_t>(keep_ms) * 1000;
+    PlaySound(ogg);
+}
+
 void AudioService::ResetDecoder() {
+    // Mini Taco: a sound that was promised its end (the stored "hmm") is still playing. What comes next is
+    // queued behind it.
+    if (esp_timer_get_time() < keep_sound_until_us_.load()) {
+        return;
+    }
     bool notify_drained = false;
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);

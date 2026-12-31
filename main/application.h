@@ -197,6 +197,25 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    /**
+     * Mini Taco: the listening just ended. Main task. heard: the voice detector heard a voice while it lasted.
+     * followup: it was a follow-up window. by_server: the server ended it (its thinking face arrived while the
+     * device was still listening), not the device. Called once for each listening that ends one of those two ways.
+     */
+    void SetListenEndHook(std::function<void(bool heard, bool followup, bool by_server)> hook) { listen_end_hook_ = std::move(hook); }
+    /**
+     * Mini Taco, without Wi-Fi or without the server (boards/waveshare/mini_common/mini_offline_logic.h).
+     * ServerUnreachable: the first call to the server after a start has failed and has not yet worked.
+     * SetClockAlways: the status line shows the time in the starting and activating states too.
+     * SetOfflineRest: those two states count as rest for the power timer, so a device on battery that never got
+     * online still switches itself off. SetHoldUpdates: a program or picture update that the first server call
+     * offers waits while this is on (a game or a timer is on the screen). All any task.
+     */
+    bool ServerUnreachable() const { return server_unreachable_.load(); }
+    void SetClockAlways(bool on) { clock_always_ = on; }
+    bool ClockAlways() const { return clock_always_.load(); }
+    void SetOfflineRest(bool on) { offline_rest_ = on; }
+    void SetHoldUpdates(bool on) { hold_updates_ = on; }
     
     /**
      * Reset protocol resources (thread-safe)
@@ -244,6 +263,16 @@ private:
     std::atomic<bool> barge_fired_{false};
     std::atomic<bool> live_call_{false};
     std::atomic<bool> live_muted_{false};
+    // Mini Taco: the stored "hmm". listen_heard_: a voice was detected in the listening now under way.
+    // listen_end_told_: the board has been told this listening ended (main task).
+    std::function<void(bool heard, bool followup, bool by_server)> listen_end_hook_;
+    std::atomic<bool> listen_heard_{false};
+    bool listen_end_told_ = true;
+    // Mini Taco: offline.
+    std::atomic<bool> server_unreachable_{false};
+    std::atomic<bool> clock_always_{false};
+    std::atomic<bool> offline_rest_{false};
+    std::atomic<bool> hold_updates_{false};
     void FireBarge();
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;

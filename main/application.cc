@@ -125,6 +125,10 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
+        // Mini Taco: remembered for the listening under way, so the board knows whether the question had a voice.
+        if (speaking && GetDeviceState() == kDeviceStateListening) {
+            listen_heard_ = true;
+        }
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
@@ -609,6 +613,7 @@ void Application::CheckNewVersion() {
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
         auto check = ota_->CheckVersion();
+        server_unreachable_ = !check;  // Mini Taco: the board offers its offline menu while this is true
         if (!check) {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
@@ -633,7 +638,14 @@ void Application::CheckNewVersion() {
                 alert_message_length >= static_cast<int>(sizeof(buffer))) {
                 snprintf(buffer, sizeof(buffer), "%s", err.Message());
             }
+#if CONFIG_MINI_TACO
+            // Mini Taco: the error sound plays for the first failure only. The Mini is useful offline now, and a
+            // sound at every retry would go on for as long as the server is away.
+            Alert(Lang::Strings::ERROR, buffer, "cloud_off",
+                  retry_count == 1 ? Lang::Sounds::OGG_EXCLAMATION : std::string_view());
+#else
             Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
+#endif
 
             ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
                      retry_count, MAX_RETRY);
@@ -644,11 +656,23 @@ void Application::CheckNewVersion() {
                 }
             }
             retry_delay *= 2;  // Double the retry delay
+#if CONFIG_MINI_TACO
+            // Mini Taco: never more than a minute between tries, so a server that comes back is found within
+            // one. The stock doubling reached 85 minutes.
+            if (retry_delay > 60) {
+                retry_delay = 60;
+            }
+#endif
             continue;
         }
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
+        // Mini Taco: an update restarts the device. One that is offered while a game or a timer started offline
+        // is on the screen waits for it to end.
+        while (hold_updates_.load() && (ota_->HasNewVersion() || ota_->HasAssetsOffer())) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
         if (ota_->HasNewVersion()) {
             // The name is for the screen. On the Mini Taco it is the build's own name; elsewhere the version.
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareName())) {
@@ -905,8 +929,16 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                Schedule([this, display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
+                    // Mini Taco: the thinking face while the device still listens means the server has ended
+                    // the question (at a pause). The board may play its stored "hmm" now.
+                    if (emotion_str == "thinking" && GetDeviceState() == kDeviceStateListening && !listen_end_told_) {
+                        listen_end_told_ = true;
+                        if (listen_end_hook_) {
+                            listen_end_hook_(listen_heard_.load(), followup_.load(), true);
+                        }
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -1128,10 +1160,18 @@ void Application::HandleStopListeningEvent() {
         // Mini Taco: a follow-up whose "listen start" was never sent (the speaker had not finished) has nothing
         // to stop.
         const bool unsent = followup_.load() && !followup_open_.load();
+        const bool was_followup = followup_.load();
         if (protocol_ && !unsent) {
             protocol_->SendStopListening();
         }
         SetDeviceState(kDeviceStateIdle);
+        // Mini Taco: the device ended the listening itself (a tap, a button let go, or a follow-up window's time).
+        if (!listen_end_told_) {
+            listen_end_told_ = true;
+            if (listen_end_hook_) {
+                listen_end_hook_(listen_heard_.load() && !unsent, was_followup, false);
+            }
+        }
     }
 }
 
@@ -1243,6 +1283,11 @@ void Application::HandleStateChangedEvent() {
     if (new_state != kDeviceStateListening) {
         followup_ = false;
         followup_open_ = false;
+    } else {
+        // Mini Taco: a new listening. Whether it holds a voice is learned from here on. A microphone left open
+        // through the answer (voice interrupt) may be hearing the voice already.
+        listen_heard_ = audio_service_.IsAudioProcessorRunning() && audio_service_.IsVoiceDetected();
+        listen_end_told_ = false;
     }
     // Mini Taco: the microphone is looked at for an interrupt only while Taco talks, and the echo canceller this
     // code switched on goes off again at rest.
@@ -1729,7 +1774,11 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
-    if (GetDeviceState() != kDeviceStateIdle) {
+    DeviceState state = GetDeviceState();
+    // Mini Taco: a device that never got online stays in the starting or activating state. The board says when
+    // that counts as rest (offline, and nothing running), so the power timer can switch it off on battery.
+    const bool offline_rest = offline_rest_.load() && (state == kDeviceStateStarting || state == kDeviceStateActivating);
+    if (state != kDeviceStateIdle && !offline_rest) {
         return false;
     }
 

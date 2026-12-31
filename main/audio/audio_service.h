@@ -160,6 +160,10 @@ public:
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
+    // Mini Taco: plays a short sound that is allowed to end. For keep_ms from now ResetDecoder does nothing, so
+    // speech that starts in that time is queued behind the sound: the sound is not cut in the middle (no click)
+    // and the two never play together. Used for the stored "hmm" only. Any task.
+    void PlaySoundKept(const std::string_view& sound, int keep_ms);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -227,6 +231,8 @@ private:
     std::atomic<bool> input_blocked_{false};
     // Mini Taco: voice interrupt.
     std::function<void(const int16_t* pcm, size_t samples, bool vad)> voice_tap_;
+    // Mini Taco: until this time (microseconds since start) a sound from PlaySoundKept is left to end.
+    std::atomic<int64_t> keep_sound_until_us_{0};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

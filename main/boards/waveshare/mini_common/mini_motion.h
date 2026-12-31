@@ -18,6 +18,7 @@
 #include <lvgl.h>
 
 #include "display/display.h"
+#include "mini_hop_logic.h"
 #include "mini_i2c.h"
 #include "mini_lift_logic.h"
 #include "mini_logic.h"
@@ -31,6 +32,8 @@ public:
         std::function<void(bool down)> face_down;
         std::function<void(int deg)> lean;  // called while he is tilted; right is positive
         std::function<void()> lift;         // picked up: still, then a push and a tilt (mini_lift_logic.h)
+        // While hops are counted: the size of the pull in g at each reading, and when (ms since the start).
+        std::function<void(float g, int64_t now_ms)> hop;
     };
     void Begin(i2c_master_bus_handle_t bus, Display* display, Hooks hooks);
     // Any thread. Kept across restarts.
@@ -41,6 +44,9 @@ public:
     // Any thread. While a tilt game runs the chip is read even when shake and tilt play is switched off, and the
     // taco does not get dizzy or lean. Lying face down is still noticed.
     void SetGame(bool on) { game_ = on; }
+    // Display lock held. While hops are counted the chip is read every mini::kHopReadMs, and each reading's size
+    // goes to the hop hook. The taco does not get dizzy or lean, and everything else keeps its usual 50 ms pace.
+    void SetHop(bool on);
     // Any thread. Pick up to wake: while on, the chip is read for lifts even when shake and tilt play is off.
     // The board keeps the setting.
     void SetLift(bool on) { lift_on_ = on; }
@@ -69,6 +75,9 @@ private:
     std::atomic<bool> enabled_{true};
     std::atomic<bool> game_{false};
     std::atomic<bool> lift_on_{false};
+    std::atomic<bool> hop_{false};
+    lv_timer_t* timer_ = nullptr;
+    int64_t slow_ms_ = 0;  // when the 50 ms readers last ran, while hops are counted
     int idle_ticks_ = 0;
     int lean_ = 0;
     void Note(bool sense_down);   // LVGL task: copies the reading into health_

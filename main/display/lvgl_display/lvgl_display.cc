@@ -215,7 +215,8 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
 
     // Update time — show HH:MM when idle; refresh immediately on state
     // transitions (update_all=true) and on every minute change thereafter.
-    if (app.GetDeviceState() == kDeviceStateIdle) {
+    // Mini Taco: offline before the first server call the device is never "idle", and the clock shows anyway.
+    if (app.GetDeviceState() == kDeviceStateIdle || app.ClockAlways()) {
         time_t now = time(NULL);
         struct tm* tm_now = localtime(&now);
         if (tm_now->tm_year >= 2025 - 1900) {

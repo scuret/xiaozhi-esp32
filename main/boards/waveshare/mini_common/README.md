@@ -12,9 +12,9 @@ Build either one with `firmware/build_mini.sh` in the minitaco repo: plain for t
 ## What is here
 
 - `mini_board.h`: the class `MiniTacoBoard`. It holds the screen sleep, the PWR key read from the power chip, the volume bars, hold to talk, the cards, the tools, the motion chip, the alarm, and the Wi-Fi screen. A board's own class inherits from it.
-- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_follow.*`, `mini_i2c.h`: the parts.
-- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`, `mini_barge_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks all seven on a computer (628 checks).
-- `sounds/`: three alert sounds that take the place of the stock ones in a Mini build. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes them.
+- `taco_character.*`, `charm_cards.*`, `mini_wifi.*`, `mini_story.*`, `mini_alarm.*`, `mini_motion.*`, `mini_game.*`, `mini_portal.*`, `mini_timer.*`, `mini_mute.*`, `mini_walkie.*`, `mini_follow.*`, `mini_hop.*`, `mini_offline.*`, `mini_i2c.h`: the parts.
+- `mini_logic.h`, `mini_game_logic.h`, `mini_portal_logic.h`, `mini_timer_logic.h`, `mini_walkie_logic.h`, `mini_follow_logic.h`, `mini_lift_logic.h`, `mini_barge_logic.h`, `mini_radio_logic.h`, `mini_hmm_logic.h`, `mini_hop_logic.h`, `mini_offline_logic.h`: every decision that needs no hardware. `firmware/test/run_mini_logic.sh` in the minitaco repo checks them all on a computer (966 checks).
+- `sounds/`: three alert sounds that take the place of the stock ones in a Mini build, and the two stored hums. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes them.
 - `charm_assets/`: the character's picture pack. Git ignores it, and it must never be added: this repository is public. `firmware/sync_to_fork.sh` puts it there.
 
 ## What a board's folder holds
@@ -443,3 +443,127 @@ A Mini at the very edge of its Wi-Fi's range can also see unanswered joins. It m
 needs. It stays online if it does, and the ring takes it back up if that power stops working.
 
 The log line to look for over USB: `MiniRadio: 2 joins unanswered, sending power moved from 0 to 52`.
+
+## The stored "hmm", the hop counter, and offline (2026-12-30)
+
+Three things, all built and checked on a computer. None has run on a board, and every number below is a starting
+value.
+
+### The stored "hmm"
+
+The server used to send a short "hmm" as speech while Claude thinks. The Mini can now play its own, the moment a
+question ends. It is a soft synthetic hum that glides between two notes, about 0.4 seconds long. It is not Taco's
+voice: nothing here can make his voice, so say so plainly to anyone who asks. Two are stored (`sounds/hmm_1.ogg`
+rises, `sounds/hmm_2.ogg` falls) and they take turns. `firmware/tools/gen_mini_sounds.py` in the minitaco repo makes
+and checks them (under 0.6 s, at -12 dBFS, between 400 Hz and 3 kHz, no click at either end).
+
+- `self.hmm.set {on}` switches it. It is off at every start and is not kept.
+- The Mini learns a question ended in two ways. It ended it itself (a tap, the button let go, its own pause
+  detector). Or the server ended it at a pause: the server's thinking face arrives while the Mini still listens,
+  and `Application` takes that as the sign. Both call `SetListenEndHook`.
+- `mini_hmm_logic.h` decides. `HmmWanted`: only when switched on and the Mini's voice detector heard a voice in that
+  listening, so a follow-up window that heard nothing never hums. Then the Mini waits `kHmmDelayMs` (150 ms) and
+  asks `HmmBlocked`: no hum if his answer has started, or in a call, a game, a hop count, the alarm, the Wi-Fi
+  screen, "Time's up!", Find my Taco, the bedtime look, with the ears off, on a dark screen, or when "off".
+- The hum is allowed to end. For `kHmmKeepMs` (460 ms) after it starts, `AudioService::ResetDecoder` does nothing, so
+  an answer that starts in that time is queued behind the hum. The two never sound together and the hum is never
+  cut in the middle. The cost: his first word can be up to 0.4 seconds later than it would have been.
+- The Mini cannot know what the server knows about one turn (a sensitive word, the setup talk, a line the server
+  speaks itself while a slow model thinks). The server switches the hum off for those with `self.hmm.set`.
+
+### The hop counter
+
+`self.hop.start {target 1..50, seconds 5..120}` shows a big number, and the Mini counts hops from the motion chip
+while the child holds it. `self.hop.stop {}` ends it. One note follows every count:
+`notifications/hop {count, target, ms, reason}` with reason `target`, `time`, `stopped` (the X or a side button), or
+`interrupted` (a call, the alarm, a card, a dark screen, "off", a game, another count, or the server's stop). A
+note that cannot be sent within `kHopNoteKeepMs` (30 s) is dropped, and nothing is owed after a restart.
+`self.hop.start` answers at once: true, or one of these: "The Mini is switched off.", "A call is on.", "The
+wake-up alarm is showing.", "The Wi-Fi screen is open.", "A game is running.", "A card is waiting for an answer.",
+"The Mini is not ready yet.", "The motion chip is not answering, so hops cannot be counted."
+
+The rule is `HopCounter` in `mini_hop_logic.h`. It reads the size of the pull in g, every `kHopReadMs` (20 ms) while
+a count runs. One hop is a push (`kHopPushG` 1.25 g or more), then air within `kHopPushWindowMs` (450 ms) of it (under
+`kHopAirG` 0.55 g for `kHopAirMinMs` 90 ms to `kHopAirMaxMs` 700 ms), then a landing (`kHopLandG` 1.60 g or more
+within `kHopLandWindowMs` 250 ms). A landing is also the push of the next hop. Two hops are never counted within
+`kHopRefractoryMs` (250 ms), and readings more than `kHopGapMs` (200 ms) apart start the rule over.
+
+What that keeps out: walking (no air), shaking (the dips are too short), tilting (the pull stays near 1 g), setting
+it down (no air), a drop (no push), and a long fall or a throw (air too long). What it gets wrong, honestly: tossing
+the Mini up and catching it hard counts, slow hard pumping of the arm about twice a second can count, running may
+count, and a very soft landing is missed.
+
+The screen is `mini_hop.cc`: the count in bars 150 px tall (132 on the 1.8), a ring for the time left in the
+timer's colors, "of 10" under the number, and an X in the top right corner. The taco is not on it. Only the X and
+the side buttons end a count early. A touch anywhere else does nothing, because a hand that holds a hopping Mini is
+on the glass all the time. Each hop plays the short pop sound. The last number stays `kHopEndShowMs` (2.5 s), or
+until Taco speaks. The sizes are `kHop...` in each board's `mini_layout.h`.
+
+### Offline
+
+What the Mini did before, read from the code:
+
+- With no known network at the start it stayed "starting" for good. The Wi-Fi screen opened, and with that closed a
+  tap on the taco did nothing. No clock showed. The alarm lit the screen with no sound, and the timer's chime, a
+  game's chime, and the volume beep were silent too, because all of them played only "at rest". The volume button
+  did nothing. The screen never dimmed, and on battery the Mini never switched itself off.
+- On Wi-Fi with the server away at the start, it showed an error in English with the error sound, again at every
+  retry, with the wait doubling from 10 seconds up to 85 minutes.
+- With Wi-Fi lost after a good start, a tap tried to connect and showed an error. A running timer and the games
+  went on.
+
+Now `mini_offline_logic.h` decides whether the Mini is online, without Wi-Fi, or on Wi-Fi without the server
+(`LinkFor`). A start that has not joined after `kOfflineStartGraceMs` (12 s) is offline, and so is one that found no
+known network, at once. Offline:
+
+- A small mark shows under the left end of the status line: a grey Wi-Fi fan with a red slash, or a white fan with
+  a red "!" when Wi-Fi is there and the server is not. Tapping that corner still opens the Wi-Fi screen.
+- A tap on the taco, or the talk button, opens the offline menu (`mini_offline.cc`): four tiles with a picture and
+  one word each. Timer (then 1, 2, 5, or 10 minutes, on the visual timer's own screen), Snake, Blocks, and Wi-Fi.
+  Nothing tries to listen. The game tiles are greyed when the motion chip does not answer.
+- The menu closes by itself when the Mini is online again, when the alarm, a card, or a call needs the screen, and
+  after `kOfflineMenuIdleMs` (45 s) untouched. A game or a timer is its own screen: getting back online does not
+  touch it, and a firmware or picture update offered at that moment waits until it ends
+  (`Application::SetHoldUpdates`).
+- The clock shows, the wake-up alarm sounds, and the timer and game chimes play (`ChimeMay`). The time comes from
+  the clock chip, so it is right only if the Mini has been online once since the chip lost power.
+- The volume button steps the volume by itself, in five steps (`kOfflineVolumeSteps`). It never goes above the
+  volume the Mini had the first time the button was pressed offline, since the server alone knows what a grown-up
+  allows. That limit is kept in the settings as `vol_cap` and is forgotten when the server next sets the volume.
+- The screen dims and sleeps as it does online, and on battery the Mini switches itself off (`OfflineRest`).
+- With the server away the error shows as before, but the error sound plays once, and the Mini tries again at
+  least once a minute.
+- A timer from the menu has the id `kOfflineTimerId` and is never reported. A game from the menu runs up to
+  `kOfflineGameSeconds` (300 s) and its result is owed to the server like any other, so the server can receive the
+  end of a game it never started. The best score shown is the best since the start.
+
+On the 1.8, whose BOOT button is also its volume, BOOT opens the Wi-Fi screen only in the first 12 seconds of a
+start. After that a click is one volume step and a hold opens the menu, which has the Wi-Fi tile.
+
+### What the checks prove
+
+`firmware/test/run_mini_logic.sh` in the minitaco repo: 966 checks, 116 of them for these three headers. They cover
+every reason a hum must not play; made-up hop traces (clean hops at four paces, read every 20 and every 50 ms, small
+hops, high jumps, walking, two kinds of shaking, tilting, a set-down, a pick-up, a drop, a long fall, a soft catch, a
+gap in the readings, and a mix); the count's start, target, time, and note; and the offline link, menu, chimes,
+rest, and volume steps for every cap from 1 to 100. Real hops by a real child have never been measured, so the
+traces are a guess at what the chip reports.
+
+### Things to try on a real board
+
+1. Hum: switch it on from the server, ask a question, and listen for the hum before the answer. Check that it never
+   overlaps his first word and that there is no click. Ask at bedtime and during a game: no hum.
+2. Hop: ten hops holding the Mini at the chest, and again with the arm swinging. Then walk for 20 seconds, shake
+   it, tilt it, and set it down: the number should not move. Note what miscounts and tune `kHopPushG`, `kHopAirG`,
+   and `kHopLandG`. The log line is `MiniHop: hop count ended: 7 of 10 in 15250 ms (time)`.
+3. Hop: check the big number and the ring on both boards, and that the X and each side button end it.
+4. Offline: start with the router off. The mark should show within 12 seconds, a tap on the taco should open the
+   menu, and each tile should work. Check the clock, set an alarm for a minute ahead, and press the volume button.
+5. Offline: start a game from the menu, switch the router on, and finish the game. Nothing should cut it off, and
+   the mark should go when the Mini is online.
+6. Offline: block the server only (a guest network with no internet). The mark should have the red "!", and the
+   error sound should play once.
+7. Offline on battery: leave it alone. The screen should dim and sleep, and the Mini should switch itself off
+   about eight minutes after the last use (three minutes, then the power timer's five).
+
+The log line for the link is `link: no Wi-Fi`, `link: no server`, or `link: online`.
