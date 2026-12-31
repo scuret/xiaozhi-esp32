@@ -417,3 +417,29 @@ A call between two Minis that both have echo cancelling is live: both talk and h
 9. Hang up from each side in turn. Call a 1.8 from a 2.16: one side at a time, as before.
 10. Open the Health page: the motion reading shows flat on a table (z near 1 or -1), then tilted.
 
+
+## A weak sender, healed (2026-12-30)
+
+One real Mini 2.16 could see its Wi-Fi at a strong signal and never join it, or a phone's hotspot. Every request to
+join went unanswered: the driver logged `auth -> init` again and again and `WiFi disconnected, reason: 2` (auth
+expired). That happens before the password is checked. The board hears well and is not heard back at full sending
+power. Two other boards of the same model join the same network at full power, so it is this unit, not the model.
+
+`mini_radio.cc` watches the Wi-Fi events, and `mini_radio_logic.h` holds the rule, which is checked on a computer:
+
+- While nothing has joined since the start, every 2 unanswered joins in a row (`kRadioUnanswered`) move the sending
+  power to the next in a ring: full power, 13 dBm, 8.5 dBm, and round to full again (`kRadioRing`).
+- A join at a power this start moved to is kept for the next start, in the Wi-Fi library's own setting
+  (`wifi` / `max_tx_power`), which it reads before its first try. Full power is kept by removing the setting.
+- Any other failure (a wrong password, no such network) is not counted and breaks the run.
+- Once anything has joined, nothing moves until the next start.
+
+The ring is the way back. A Mini whose kept power stops working goes round to full power by itself.
+
+Proven on that board: two joins unanswered at full power, power moved to 13 dBm, joined on the next try, and the
+setting was kept. Not tried: the lowest step, the way back to full power, and a Mini 1.8.
+
+A Mini at the very edge of its Wi-Fi's range can also see unanswered joins. It may settle on a lower power than it
+needs. It stays online if it does, and the ring takes it back up if that power stops working.
+
+The log line to look for over USB: `MiniRadio: 2 joins unanswered, sending power moved from 0 to 52`.

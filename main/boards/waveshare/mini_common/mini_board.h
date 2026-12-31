@@ -30,6 +30,7 @@
 #include "charm_cards.h"
 #include "mini_follow.h"
 #include "mini_follow_logic.h"
+#include "mini_radio.h"
 #include "mini_wifi.h"
 #include "mini_story.h"
 #include "mini_motion.h"
@@ -2795,6 +2796,7 @@ protected:
 
     // The last step of a board's start.
     void FinishStart() {
+        mini::RadioStart();
         {
             Settings settings("charm", true);
             boots_ = settings.GetInt("boots", 0) + 1;
